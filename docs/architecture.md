@@ -27,7 +27,7 @@ store, knowledge vault, or website CMS.
 
 | Surface | Authority |
 | --- | --- |
-| OPL Relay | mail identities, raw mail evidence, memory evidence, drafts, send receipts |
+| MailX MCP / OPL Relay | mail identities, raw mail evidence, Relay memory evidence, drafts, send receipts |
 | User-selected knowledge source | canonical personal notes and profile values in Obsidian or a normal Markdown directory |
 | `gflab_web` | public publication/news content and deployment |
 | OPL Persona | derived PI context, source-version dependencies, proposals and local task continuation |
@@ -247,12 +247,14 @@ the adapter's resource grant and the final readback remain distinct records.
 
 ## Inbox and Obsidian proposal contracts
 
-`mail.triage` consumes one validated Relay facts envelope, an agent assessment,
-and Persona's private policy/context snapshots (`data/persona/knowledge-inputs.json`
-mapping `identity`, `team`, `projects`, and `mail_policy` to accepted Framework
-knowledge IDs); role selection, digest semantics, and failure rules live in
-[Mail Policy](mail-policy.md). Persona keeps Relay's refs-set digest solely as
-provenance and never turns a triage proposal into a mailbox write.
+`mail.triage` consumes one validated mail evidence envelope (`relay_evidence` v2
+or MailX `mail_evidence` v1), an agent assessment, and Persona's private
+policy/context snapshots (`data/persona/knowledge-inputs.json` mapping
+`identity`, `team`, `projects`, and `mail_policy` to accepted Framework knowledge
+IDs); role selection, digest semantics, and failure rules live in
+[Mail Policy](mail-policy.md). Persona keeps Relay's refs-set digest or MailX's
+content digest solely as provenance and never turns a triage proposal into a
+mailbox write.
 
 `inbox.py` stores `opl-persona-inbox.v1` at `data/persona/inbox/items.json`.
 Its item states are `staged`, `routed`, `consumed`, and `discarded`; route refs

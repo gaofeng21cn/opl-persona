@@ -13,9 +13,11 @@ revisions, and access grants under the shared
 Persona keeps role references in the Profile; it does not require another copy
 of the personal source documents.
 
-Relay owns mailbox facts, stable `email-store://` identities, drafts, sends,
-and receipts. Its facts-only `opl-relay-mail-triage-evidence.v2` bridge carries
-a refs-set provenance digest, not a policy content digest.
+Relay (and MailX MCP) own mailbox facts, message identities (`email-store://`
+for Relay, `mailx://<account_id>/<email_id>` for MailX), drafts, sends, and
+receipts. Relay's facts-only `opl-relay-mail-triage-evidence.v2` bridge carries
+a refs-set provenance digest, not a policy content digest; MailX evidence uses
+`opl-mailx-mail-triage-evidence.v1` with a verified `sha256:` content digest.
 
 ## Source selection
 
@@ -41,13 +43,16 @@ filename is not an implicit authority.
 For a draft, read `personal.context.v1#contexts` with `purpose=mail-drafting`.
 The academic-mail response pairs accepted policy bodies and their source revisions
 with approved memories for the scene and the selected person, if one was supplied.
-Relay provides the original conversation and recipient routing. A user-approved
-correction can become a prospective policy change through
+The mail backend (MailX MCP or OPL Relay) provides the original conversation,
+recipient routing, and draft/send execution. A user-approved correction can
+become a prospective policy change through
 `communications.mail.v1#draft.feedback.propose`. The caller supplies the refs
-and fingerprints for the draft and corrected revision. `this-draft` creates no
-proposal. `reuse` opens an ordinary note proposal for an existing selected policy
-at its current base hash. A pending proposal never enters drafting context.
-After the owner applies and accepts the revision, later reads use the new body.
+and fingerprints for the draft and corrected revision (such as
+`mailx-draft://<draftId>?revision=<rev>` or Relay workbench `writing_sample`
+refs). `this-draft` creates no proposal. `reuse` opens an ordinary note
+proposal for an existing selected policy at its current base hash. A pending
+proposal never enters drafting context. After the owner applies and accepts the
+revision, later reads use the new body.
 
 The opt-in evaluation, `python3 scripts/evaluate-mail-drafting.py
 --framework-root <Framework checkout>`, runs two fresh Codex sessions with
@@ -96,11 +101,12 @@ validated refs-set digest separately as provenance metadata.
 
 ## Triage evidence
 
-Triage accepts exactly one `relay_evidence` object and one evidence-bound
-`assessment` object supplied by the calling agent. Persona validates the
-canonical `email-store://` identity, nested `mail.headers`, parsed recipient
-facts, raw-message hashes, freshness, Relay policy-ref digest, and write
-boundary before using it.
+Triage accepts exactly one verified mail evidence object (`relay_evidence`
+following `opl-relay-mail-triage-evidence.v2`, or `mail_evidence` following
+`opl-mailx-mail-triage-evidence.v1`) and one evidence-bound `assessment` object
+supplied by the calling agent. Persona validates the canonical `email-store://`
+or `mailx://` identity, headers, parsed recipient facts, content hashes, and
+read-only provenance before using it.
 
 Persona then reads selected `identity`, `team`, and `projects` sources through
 the same Framework boundary. Identity sources use Markdown fields such as

@@ -19,8 +19,10 @@ from .policy import (
 
 SCHEMA_VERSION = "opl-persona-proposal.v1"
 RELAY_TRIAGE_EVIDENCE_SCHEMA = "opl-relay-mail-triage-evidence.v2"
+MAILX_TRIAGE_EVIDENCE_SCHEMA = "opl-mailx-mail-triage-evidence.v1"
 RELAY_POLICY_DIGEST_SCOPE = "relay_policy_refs.v1"
 _EMAIL_STORE_REF = re.compile(r"^email-store://[^/\s]+/[^/\s]+/[1-9][0-9]*/[0-9a-f]{16}$")
+_MAILX_ID_SEGMENT = re.compile(r"^[^/\s]+$")
 OBSIDIAN_NOTE_CONTRACT = "knowledge.obsidian.note.v1"
 _DRAFT_FEEDBACK_FIELDS = ("draft_ref", "draft_fingerprint", "final_ref", "final_fingerprint")
 
@@ -99,7 +101,7 @@ def _relay_v2_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Verify Relay's facts-only envelope before Persona interprets it."""
 
     if set(payload) != {"relay_evidence", "assessment"}:
-        raise ValueError("mail triage requires relay_evidence and assessment inputs")
+        raise ValueError("mail triage requires relay_evidence and assessment inputs (or mail_evidence and assessment)")
     evidence = payload.get("relay_evidence")
     if not isinstance(evidence, Mapping):
         raise ValueError("relay_evidence must be an object")
@@ -219,6 +221,148 @@ def _relay_v2_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
         "relay_policy_refs": relay_policy_refs,
         "relay_policy_digest": relay_policy_digest,
         "relay_evidence_schema": RELAY_TRIAGE_EVIDENCE_SCHEMA,
+    }
+
+
+def _mailx_address_entry(item: object, field_name: str) -> Any:
+    if isinstance(item, str):
+        if not item.strip():
+            raise ValueError(f"{field_name} entries must be non-empty")
+        return item
+    if isinstance(item, Mapping):
+        allowed = {"name", "address", "email"}
+        unexpected = sorted(set(item) - allowed)
+        if unexpected:
+            raise ValueError(f"{field_name} contains unsupported fields: " + ", ".join(unexpected))
+        raw_address = item.get("address") if "address" in item else item.get("email")
+        if not isinstance(raw_address, str) or not raw_address.strip():
+            raise ValueError(f"{field_name} entries require a non-empty address")
+        name = item.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ValueError(f"{field_name} entry name must be a string or null")
+        return {"name": (name or "").strip(), "address": raw_address.strip()}
+    raise ValueError(f"{field_name} entries must be strings or address objects")
+
+
+def _mailx_address_list(value: object, field_name: str, *, required: bool = False) -> list[dict[str, str]]:
+    if value is None:
+        if required:
+            raise ValueError(f"{field_name} is required")
+        return []
+    if isinstance(value, str):
+        parsed = _address_strings(value)
+    elif isinstance(value, list):
+        entries = [_mailx_address_entry(item, field_name) for item in value]
+        parsed = _addresses(entries)
+    else:
+        raise ValueError(f"{field_name} must be a list or string")
+    if required and not parsed:
+        raise ValueError(f"{field_name} must contain at least one recipient")
+    return parsed
+
+
+def _mailx_sender(value: object) -> str:
+    if isinstance(value, str):
+        if not value.strip() or not _address_strings(value):
+            raise ValueError("mail_evidence.mail.from must be a valid sender")
+        return value.strip()
+    if isinstance(value, Mapping):
+        entry = _mailx_address_entry(value, "mail_evidence.mail.from")
+        parsed = _addresses([entry])
+        if not parsed:
+            raise ValueError("mail_evidence.mail.from must contain a valid email address")
+        sender = parsed[0]
+        return f"{sender['name']} <{sender['email']}>" if sender.get("name") else sender["email"]
+    raise ValueError("mail_evidence.mail.from must be a string or address object")
+
+
+def _mailx_v1_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify facts-only MailX MCP mail evidence before Persona interprets it."""
+
+    if set(payload) != {"mail_evidence", "assessment"}:
+        raise ValueError("mail triage requires mail_evidence and assessment inputs")
+    evidence = payload.get("mail_evidence")
+    if not isinstance(evidence, Mapping):
+        raise ValueError("mail_evidence must be an object")
+    allowed_top = {"schema_version", "provider", "account_id", "email_id", "source_refs", "mail", "observed_at"}
+    unexpected_top = sorted(set(evidence) - allowed_top)
+    if unexpected_top:
+        raise ValueError("mail_evidence contains unsupported fields: " + ", ".join(unexpected_top))
+    if evidence.get("schema_version") != MAILX_TRIAGE_EVIDENCE_SCHEMA:
+        raise ValueError(f"mail_evidence.schema_version must be {MAILX_TRIAGE_EVIDENCE_SCHEMA}")
+    if evidence.get("provider") != "mailx":
+        raise ValueError("mail_evidence.provider must be mailx")
+    account_id = evidence.get("account_id")
+    email_id = evidence.get("email_id")
+    if not isinstance(account_id, str) or not _MAILX_ID_SEGMENT.fullmatch(account_id):
+        raise ValueError("mail_evidence.account_id must be a single non-empty path segment")
+    if not isinstance(email_id, str) or not _MAILX_ID_SEGMENT.fullmatch(email_id):
+        raise ValueError("mail_evidence.email_id must be a single non-empty path segment")
+    email_ref = f"mailx://{account_id}/{email_id}"
+    if "source_refs" in evidence:
+        source_refs = evidence["source_refs"]
+        if source_refs != [email_ref]:
+            raise ValueError("mail_evidence.source_refs must equal [mailx://<account_id>/<email_id>]")
+    if "observed_at" in evidence:
+        observed_at = evidence["observed_at"]
+        if not isinstance(observed_at, str) or not observed_at.strip():
+            raise ValueError("mail_evidence.observed_at must be a non-empty string")
+    mail = evidence.get("mail")
+    if not isinstance(mail, Mapping):
+        raise ValueError("mail_evidence.mail is required")
+    allowed_mail = {
+        "subject", "from", "to", "cc", "bcc", "received_at", "body_text", "text", "body_sha256", "folder_id",
+    }
+    unexpected_mail = sorted(set(mail) - allowed_mail)
+    if unexpected_mail:
+        raise ValueError("mail_evidence.mail contains unsupported fields: " + ", ".join(unexpected_mail))
+    subject = mail.get("subject")
+    if not isinstance(subject, str):
+        raise ValueError("mail_evidence.mail.subject must be a string")
+    sender = _mailx_sender(mail.get("from"))
+    to_list = _mailx_address_list(mail.get("to"), "mail_evidence.mail.to", required=True)
+    cc_list = _mailx_address_list(mail.get("cc"), "mail_evidence.mail.cc")
+    bcc_list = _mailx_address_list(mail.get("bcc"), "mail_evidence.mail.bcc")
+    received_at = mail.get("received_at")
+    if not isinstance(received_at, str) or not received_at.strip():
+        raise ValueError("mail_evidence.mail.received_at is required")
+    if "folder_id" in mail and mail["folder_id"] is not None:
+        if not isinstance(mail["folder_id"], str) or not mail["folder_id"].strip():
+            raise ValueError("mail_evidence.mail.folder_id must be a non-empty string")
+    has_body_text = "body_text" in mail
+    has_text = "text" in mail
+    if not has_body_text and not has_text:
+        raise ValueError("mail_evidence.mail requires body_text or text")
+    if has_body_text and not isinstance(mail["body_text"], str):
+        raise ValueError("mail_evidence.mail.body_text must be a string")
+    if has_text and not isinstance(mail["text"], str):
+        raise ValueError("mail_evidence.mail.text must be a string")
+    if has_body_text and has_text and mail["body_text"] != mail["text"]:
+        raise ValueError("mail_evidence.mail.body_text and text must match when both are provided")
+    body = mail["body_text"] if has_body_text else mail["text"]
+    computed_digest = f"sha256:{hashlib.sha256(body.encode('utf-8')).hexdigest()}"
+    if "body_sha256" in mail:
+        supplied_digest = _sha256(mail["body_sha256"], "mail_evidence.mail.body_sha256")
+        if supplied_digest != computed_digest:
+            raise ValueError("mail_evidence.mail.body_sha256 does not match mail body")
+    return {
+        "email_ref": email_ref,
+        "source_refs": [email_ref],
+        "subject": subject.strip(),
+        "summary": body.strip()[:_MAX_TRIAGE_SUMMARY] or subject.strip(),
+        "body": body,
+        "from": sender,
+        "to": to_list,
+        "cc": cc_list,
+        "bcc": bcc_list,
+        "user_addresses": [],
+        "actual_first_author": None,
+        "team_members": [],
+        "follow_up_by": None,
+        "evidence_provider": "mailx",
+        "evidence_schema": MAILX_TRIAGE_EVIDENCE_SCHEMA,
+        "content_digest": computed_digest,
+        "received_at": received_at.strip(),
     }
 
 
@@ -594,16 +738,20 @@ def build_inbox_capture_proposals(payload: Mapping[str, Any]) -> dict[str, Any]:
 def build_mail_triage_proposals(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Create inbox-capture and policy-bound mail-triage proposals.
 
-    Persona accepts only a verified Relay v2 facts-only envelope. Relay remains
-    the authority for the email identity, mailbox state, draft lifecycle, and
-    any later action; Persona reloads its own Markdown policy before judging it.
+    Persona accepts either a verified Relay v2 facts-only envelope or verified
+    MailX MCP mail evidence. Mail ownership, draft lifecycle, and any later
+    mailbox operation remain with the mail backend; Persona reloads its own
+    Markdown policy before judging it.
     """
-    relay = _relay_v2_evidence(payload)
-    email_ref = relay["email_ref"]
-    source_refs = relay["source_refs"]
+    if "mail_evidence" in payload and "relay_evidence" not in payload:
+        mail = _mailx_v1_evidence(payload)
+    else:
+        mail = _relay_v2_evidence(payload)
+    email_ref = mail["email_ref"]
+    source_refs = mail["source_refs"]
     policy_refs, policy_digest, policy_source_versions = _policy_provenance()
-    subject = relay["subject"]
-    summary = relay["summary"]
+    subject = mail["subject"]
+    summary = mail["summary"]
     mail_context = _mail_context_provenance()
     source_versions = dict(policy_source_versions)
     for identifier, revision in mail_context.source_versions.items():
@@ -613,12 +761,12 @@ def build_mail_triage_proposals(payload: Mapping[str, Any]) -> dict[str, Any]:
     manuscript_context = resolve_manuscript_context(
         mail_context,
         subject=subject,
-        body=relay["body"],
+        body=mail["body"],
     )
-    relay["user_addresses"] = list(mail_context.user_addresses)
-    relay["team_members"] = [dict(item) for item in mail_context.team_members]
-    relay.update(manuscript_context)
-    routing = _recipient_analysis(relay)
+    mail["user_addresses"] = list(mail_context.user_addresses)
+    mail["team_members"] = [dict(item) for item in mail_context.team_members]
+    mail.update(manuscript_context)
+    routing = _recipient_analysis(mail)
     assessment = _validated_assessment(payload["assessment"], email_ref=email_ref)
     uncertainty = assessment["uncertainty"]
     if not routing["recipient_identity_known"] and (
@@ -645,24 +793,37 @@ def build_mail_triage_proposals(payload: Mapping[str, Any]) -> dict[str, Any]:
         payload=triage_payload,
         source_refs=source_refs,
     )
-    triage.update(
-        {
-            "policy_refs": policy_refs,
-            "policy_digest": policy_digest,
-            "policy_digest_kind": "content",
-            "policy_source_versions": policy_source_versions,
-            "relay_policy_refs": relay["relay_policy_refs"],
-            "relay_policy_digest": relay["relay_policy_digest"],
-            "relay_policy_digest_scope": RELAY_POLICY_DIGEST_SCOPE,
-            "relay_evidence_schema": relay["relay_evidence_schema"],
-            "context_refs": list(mail_context.refs),
-            "context_digest": mail_context.digest,
-            "context_digest_kind": "content",
-            "context_source_versions": dict(mail_context.source_versions),
-            "manuscript_alias": manuscript_context.get("manuscript_alias"),
-            "decision_scope": "proposal_only",
-        }
-    )
+    provenance_meta: dict[str, Any] = {
+        "policy_refs": policy_refs,
+        "policy_digest": policy_digest,
+        "policy_digest_kind": "content",
+        "policy_source_versions": policy_source_versions,
+        "context_refs": list(mail_context.refs),
+        "context_digest": mail_context.digest,
+        "context_digest_kind": "content",
+        "context_source_versions": dict(mail_context.source_versions),
+        "manuscript_alias": manuscript_context.get("manuscript_alias"),
+        "decision_scope": "proposal_only",
+    }
+    if "relay_evidence_schema" in mail:
+        provenance_meta.update(
+            {
+                "relay_policy_refs": mail["relay_policy_refs"],
+                "relay_policy_digest": mail["relay_policy_digest"],
+                "relay_policy_digest_scope": RELAY_POLICY_DIGEST_SCOPE,
+                "relay_evidence_schema": mail["relay_evidence_schema"],
+            }
+        )
+    else:
+        provenance_meta.update(
+            {
+                "evidence_provider": mail["evidence_provider"],
+                "evidence_schema": mail["evidence_schema"],
+                "content_digest": mail["content_digest"],
+                "received_at": mail["received_at"],
+            }
+        )
+    triage.update(provenance_meta)
     return _bundle(
         "mail",
         email_ref,

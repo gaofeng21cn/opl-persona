@@ -304,6 +304,68 @@ def test_mail_triage_app_action_accepts_only_relay_v2_evidence(
     assert triage["relay_evidence_schema"] == "opl-relay-mail-triage-evidence.v2"
 
 
+def test_mail_triage_app_action_accepts_mailx_evidence_and_fails_closed_when_missing(
+    monkeypatch, capsys, tmp_path: Path
+) -> None:
+    import hashlib
+
+    profile = tmp_path / "profile"
+    configure_knowledge_inputs(monkeypatch, profile, bodies={POLICY_ID: "# Mail rules\n\n投稿论文优先。"})
+    monkeypatch.setenv("OPL_PROFILE_WORKSPACE", str(profile))
+    body = "Please review the attached revision schedule."
+    body_sha = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    mail_ev = {
+        "schema_version": "opl-mailx-mail-triage-evidence.v1",
+        "provider": "mailx",
+        "account_id": "acct-mailx",
+        "email_id": "msg-77",
+        "mail": {
+            "subject": "Revision schedule",
+            "from": {"name": "Coauthor", "address": "coauthor@example.org"},
+            "to": [{"name": None, "address": "owner@example.test"}],
+            "received_at": "2026-11-28T08:00:00Z",
+            "text": body,
+            "body_sha256": body_sha,
+        },
+    }
+    code, response = run_cli(
+        monkeypatch,
+        capsys,
+        {
+            "schema_version": REQUEST_SCHEMA,
+            "operation": "execute",
+            "ref": "communications.mail.v1#triage.propose",
+            "input": {
+                "mail_evidence": mail_ev,
+                "assessment": mail_assessment({"source_refs": ["mailx://acct-mailx/msg-77"]}),
+            },
+        },
+    )
+
+    assert code == 0
+    assert response["ok"] is True
+    triage = response["result"]["proposal_bundle"]["proposals"][1]
+    assert triage["evidence_provider"] == "mailx"
+    assert triage["evidence_schema"] == "opl-mailx-mail-triage-evidence.v1"
+    assert triage["source_refs"] == ["mailx://acct-mailx/msg-77"]
+    assert triage["approval"]["external_write_allowed"] is False
+
+    bad_code, bad_resp = run_cli(
+        monkeypatch,
+        capsys,
+        {
+            "schema_version": REQUEST_SCHEMA,
+            "operation": "execute",
+            "ref": "communications.mail.v1#triage.propose",
+            "input": {
+                "assessment": mail_assessment({"source_refs": ["mailx://acct-mailx/msg-77"]}),
+            },
+        },
+    )
+    assert bad_code == 2
+    assert bad_resp["ok"] is False
+
+
 def test_execute_rejects_undeclared_proposal_input_fields(monkeypatch, capsys) -> None:
     code, response = run_cli(
         monkeypatch,

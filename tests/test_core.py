@@ -6,11 +6,13 @@ import pytest
 
 from opl_persona.core import (
     build_inbox_capture_proposals,
+    build_mail_feedback_proposal,
     build_mail_triage_proposals,
     build_memo_proposals,
     build_obsidian_note_proposals,
     build_publication_proposals,
 )
+from opl_persona.paths import PersonaPaths
 from opl_persona.policy import load_markdown_policies
 from opl_persona.approvals import proposal_digest
 
@@ -375,3 +377,152 @@ def test_obsidian_note_proposal_has_exact_precondition_and_forbids_apply() -> No
 def test_obsidian_note_fails_closed_for_unsafe_target_or_missing_precondition(payload, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         build_obsidian_note_proposals(payload)
+
+
+def mailx_v1_evidence(
+    *,
+    account_id: str = "acct-1",
+    email_id: str = "msg-42",
+    subject: str = "Manuscript revision reminder",
+    body: str = "The journal requests an author response.",
+    to: list[dict[str, str | None]] | None = None,
+    cc: list[dict[str, str | None]] | None = None,
+    received_at: str = "2026-11-28T07:00:00Z",
+) -> dict:
+    body_sha = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return {
+        "schema_version": "opl-mailx-mail-triage-evidence.v1",
+        "provider": "mailx",
+        "account_id": account_id,
+        "email_id": email_id,
+        "mail": {
+            "subject": subject,
+            "from": {"name": "Editor", "address": "editor@example.org"},
+            "to": [{"name": "Owner", "address": "owner@example.test"}] if to is None else to,
+            "cc": [] if cc is None else cc,
+            "received_at": received_at,
+            "text": body,
+            "body_sha256": body_sha,
+        },
+    }
+
+
+def test_mail_triage_supports_mailx_evidence_with_policy_and_routing(monkeypatch, tmp_path: Path) -> None:
+    profile = _write_policy(tmp_path, monkeypatch)
+    _write_routing_context(profile, monkeypatch)
+    monkeypatch.setenv("OPL_PROFILE_WORKSPACE", str(profile))
+    evidence = mailx_v1_evidence(
+        subject="Spectrum00815-26R1 production query",
+        body="Please answer the Figure 1 licensing query.",
+        to=[{"name": None, "address": "gaof57@mail.sysu.edu.cn"}],
+    )
+    email_ref = "mailx://acct-1/msg-42"
+    result = build_mail_triage_proposals(
+        {
+            "mail_evidence": evidence,
+            "assessment": mail_assessment(
+                {"source_refs": [email_ref]},
+                recommended_action="forward_to_first_author",
+            ),
+        }
+    )
+
+    capture, triage = result["proposals"]
+    assert capture["proposal_kind"] == "personal.inbox.v1.capture"
+    assert capture["payload"]["source_refs"] == [email_ref]
+    assert triage["proposal_kind"] == "mail.triage"
+    assert triage["source_refs"] == [email_ref]
+    assert triage["evidence_provider"] == "mailx"
+    assert triage["evidence_schema"] == "opl-mailx-mail-triage-evidence.v1"
+    assert triage["content_digest"] == evidence["mail"]["body_sha256"]
+    assert triage["policy_digest"] == load_markdown_policies(workspace=profile).digest
+    assert triage["payload"]["is_unique_recipient"] is True
+    assert triage["payload"]["forward_to"]["email"] == "yinmeng23@mails.jlu.edu.cn"
+    assert all(item["approval"]["external_write_allowed"] is False for item in result["proposals"])
+
+
+@pytest.mark.parametrize(
+    "mutate, message",
+    [
+        (lambda ev: ev.__setitem__("schema_version", "opl-mailx-mail-triage-evidence.v0"), "schema_version"),
+        (lambda ev: ev.__setitem__("provider", "other"), "provider"),
+        (lambda ev: ev.__setitem__("account_id", "acct/1"), "account_id"),
+        (lambda ev: ev.__setitem__("email_id", "msg 42"), "email_id"),
+        (lambda ev: ev["mail"].__setitem__("body_sha256", sha256("f")), "body_sha256"),
+        (lambda ev: ev["mail"].__setitem__("received_at", ""), "received_at"),
+        (lambda ev: ev.__setitem__("extra", True), "unsupported fields"),
+    ],
+)
+def test_mail_triage_fails_closed_for_invalid_mailx_evidence(
+    monkeypatch, tmp_path: Path, mutate, message: str
+) -> None:
+    monkeypatch.setenv("OPL_PROFILE_WORKSPACE", str(_write_policy(tmp_path, monkeypatch)))
+    evidence = mailx_v1_evidence()
+    mutate(evidence)
+    with pytest.raises(ValueError, match=message):
+        build_mail_triage_proposals(
+            {
+                "mail_evidence": evidence,
+                "assessment": mail_assessment({"source_refs": ["mailx://acct-1/msg-42"]}),
+            }
+        )
+
+
+def test_mail_triage_rejects_mixed_or_missing_evidence_and_mismatched_ref(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("OPL_PROFILE_WORKSPACE", str(_write_policy(tmp_path, monkeypatch)))
+    relay_ev = relay_v2_evidence()
+    mailx_ev = mailx_v1_evidence()
+    with pytest.raises(ValueError, match="relay_evidence and assessment inputs"):
+        build_mail_triage_proposals({"assessment": mail_assessment(relay_ev)})
+    with pytest.raises(ValueError, match="relay_evidence and assessment inputs"):
+        build_mail_triage_proposals(
+            {
+                "relay_evidence": relay_ev,
+                "mail_evidence": mailx_ev,
+                "assessment": mail_assessment(relay_ev),
+            }
+        )
+    with pytest.raises(ValueError, match="assessment.email_ref"):
+        build_mail_triage_proposals(
+            {
+                "mail_evidence": mailx_ev,
+                "assessment": mail_assessment({"source_refs": ["mailx://acct-1/other"]}),
+            }
+        )
+
+
+def test_mail_feedback_accepts_mailx_draft_refs(monkeypatch, tmp_path: Path) -> None:
+    profile = _write_policy(tmp_path, monkeypatch)
+    monkeypatch.setenv("OPL_PROFILE_WORKSPACE", str(profile))
+    paths = PersonaPaths.resolve()
+    bundle = build_mail_feedback_proposal(
+        {
+            "disposition": "reuse",
+            "draft_ref": "mailx-draft://draft-9?revision=1",
+            "draft_fingerprint": sha256("a"),
+            "final_ref": "mailx-draft://draft-9?revision=2",
+            "final_fingerprint": sha256("b"),
+            "note": {
+                "target_path": "policies/mail.md",
+                "expected_digest": "sha256:" + hashlib.sha256(POLICY_BODY.encode("utf-8")).hexdigest(),
+                "body": "# Updated rule\nUse formal greetings.\n",
+                "knowledge_writeback": {
+                    "knowledge_id": POLICY_ID,
+                    "target_scope": {"kind": "topic", "id": "synthetic.mail"},
+                    "content_kind": "policy",
+                    "proposed_rule_or_mechanism": "Prefer formal greetings",
+                    "evidence_class": "synthetic",
+                    "review_requirement": "owner review",
+                },
+            },
+        },
+        paths,
+    )
+    assert bundle is not None
+    proposal = bundle["proposals"][0]
+    assert proposal["proposal_kind"] == "knowledge.obsidian.note.v1"
+    assert proposal["source_refs"] == [
+        "mailx-draft://draft-9?revision=1",
+        "mailx-draft://draft-9?revision=2",
+    ]
+    assert proposal["approval"]["external_write_allowed"] is False
