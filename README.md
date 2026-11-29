@@ -30,8 +30,8 @@ memo from the context already available to the PI.
   assessed, organized, or turned into an action.
 - Produces reviewable proposals for mail triage, Obsidian notes, and website
   updates, with source references and policy context.
-- Keeps external writes under the authority of their owner: Relay handles mail
-  facts, drafts, Apple Mail review, sending, and receipts; Obsidian owns notes;
+- Keeps external writes under the authority of their owner: MailX MCP or OPL
+  Relay handles mail facts, drafts, sending, and receipts; Obsidian owns notes;
   and the website repository owns publication and deployment.
 
 Persona is a judgment and coordination layer. It is not a replacement mail
