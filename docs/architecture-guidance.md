@@ -32,13 +32,12 @@ flowchart TB
     U["User"] --> APP["OPL App\nchat + visual views"]
     APP --> RT["Codex / app-server\njudgment + tools + approvals"]
     RT --> P["OPL Persona\nshared context + proposals"]
-    RT --> R["OPL Relay\nmail evidence + drafts"]
+    RT --> R["MailX MCP (default)\nmail evidence + drafts"]
     P --> O["User-selected source\ncanonical private knowledge"]
     P --> W["gflab_web\npublic content + deployment authority"]
-    R --> M["Mail provider / Apple Mail\nmail and send authority"]
+    R --> M["Mail provider / MailX desktop\nmail and send authority"]
     BASE["OPL base\ncontracts + carrier delegation"] --> APP
     BASE --> P
-    BASE --> R
 ```
 
 Arrows represent calls or proposal flows, not ownership transfer.
@@ -48,7 +47,7 @@ Arrows represent calls or proposal flows, not ownership transfer.
 | `one-person-lab` | Generic Package contracts, installed discovery, carrier delegation, and aggregation | Package publication, carrier physical state, mail, Persona, website, or UI business state |
 | `one-person-lab-app` | App product contract, page state, contribution consumption, acceptance | Domain data, mail semantics, website deployment |
 | `opl-studio` | Current Desktop, WebUI and Docker App Shell; DSH/Cordis Application Host, native Codex and delivery composition | Framework Package graph or domain authority |
-| `opl-relay` | Mail identities, evidence, relationship memory, draft lifecycle, send receipts | Persona orchestration, website CMS, Obsidian vault |
+| `MailX MCP` (with legacy `opl-relay` compat) | Mail identities, raw mail evidence, signatures, draft lifecycle, send receipts | Persona orchestration, website CMS, Obsidian vault |
 | `opl-persona` | PI context, provenance, cross-domain proposal shape, resumable task orchestration, and proposal state | Mail store, private vault, website source, credentials |
 | `gflab_web` | Public publication/news source, Hugo build, deployment source | Private Persona state or mail state |
 | User-selected knowledge source | Canonical private notes, technical memos, and personal profile values in Obsidian or ordinary files | Public website or mail delivery |
@@ -86,7 +85,6 @@ Code and private data stay physically separate:
 ├── templates/
 ├── exports/
 └── data/
-    ├── relay/           # mail, memory, draft and sync state (owned by opl-relay)
     └── persona/         # role refs, derived context, Inbox, proposals, bindings, tasks, receipts
 ```
 
@@ -100,7 +98,7 @@ Every cross-system write flows through a reviewable `opl-persona-proposal.v1` (`
 source evidence -> Persona context & provenance -> explicit proposal -> user review & approval -> owner adapter -> authoritative write -> fresh readback & receipt
 ```
 
-- **OPL Relay**: owns IMAP sync, raw EML evidence, relationship memory, Apple Mail drafts, and send receipts; consumes Persona mail-context proposals without surrendering review or send authority. See [Mail Policy](mail-policy.md).
+- **MailX MCP** (default; legacy OPL Relay compatible): owns mailbox sync, mail evidence, signatures, drafts, and send receipts under agent-side send confirmation; consumes Persona context without surrendering review or send authority. See [Mail Policy](mail-policy.md).
 - **OPL Persona**: owns cross-domain context, provenance, Inbox capture staging, proposals, and resumable local task coordination. An approved proposal is never a completed write without owner execution and readback.
 - **OPL App**: renders role-neutral `app_contributions` (`task_board`, `approval_diff`, `artifact_view`, `activity_log`) without special-casing `opl-persona` or persisting shadow domain approvals; see [App Integration](app-integration.md) and [Distribution](distribution.md).
 
