@@ -10,7 +10,7 @@ State: `active_reference`
 
 ## 动态贡献
 
-Persona 和 Relay 使用角色无关的 `app_contributions`，不要求 `standard_agent` 身份。
+Persona 使用角色无关的 `app_contributions`，不要求 `standard_agent` 身份。
 App 读取 Framework 返回的 identity、presence、callability、data refs 和 action refs，
 通过同一套标准视图消费任意合规 Package。未知 Package 不需要新增静态卡片或 package-id 分支；
 单包无效或不可用只影响它和直接依赖，不阻断其他能力。
@@ -80,19 +80,19 @@ owner 持久化 scope-bound approval，note.apply
 显示真实 readback receipt。普通 proposal approval 不允许 send/publish，也不会自动 apply。
 
 Persona proposal 的批准只允许该精确 proposal 进入相应 adapter。网站本地 apply 不等于发布；
-Obsidian 写入需要 Binding scope、proposal digest 与目标文件 precondition；Relay 草稿审核
+Obsidian 写入需要 Binding scope、proposal digest 与目标文件 precondition；邮件草稿审核
 与发送是两个动作：
 
 ```text
-Persona proposal review
-  -> Relay draft creation
-  -> Apple Mail review/edit
-  -> current draft fingerprint
+Persona proposal / context review
+  -> MailX draft creation (`mailx_draft_reply` / `mailx_draft_create`)
+  -> MailX desktop review/edit
+  -> current draft fingerprint (`mailx-draft://...?revision=...`)
   -> explicit send approval
-  -> authoritative send readback
+  -> authoritative send readback (`mailx_outbox_read`)
 ```
 
-App 不绕过 Relay 发信，也不绕过网站或知识库 adapter 写入。缺少可执行 owner handler 时，
+App 不绕过邮件执行端发信，也不绕过网站或知识库 adapter 写入。缺少可执行 owner handler 时，
 显示 owner 返回的局部不可用状态，不根据描述文本补造成功结果。
 
 ## 集成验收

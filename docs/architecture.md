@@ -27,7 +27,7 @@ store, knowledge vault, or website CMS.
 
 | Surface | Authority |
 | --- | --- |
-| MailX MCP / OPL Relay | mail identities, raw mail evidence, Relay memory evidence, drafts, send receipts |
+| MailX MCP (default) | mail identities, raw mail evidence, signatures, drafts, send receipts (legacy Relay `opl-relay` remains backward-compatible for historical records) |
 | User-selected knowledge source | canonical personal notes and profile values in Obsidian or a normal Markdown directory |
 | `gflab_web` | public publication/news content and deployment |
 | OPL Persona | derived PI context, source-version dependencies, proposals and local task continuation |
@@ -55,8 +55,8 @@ website.publication.v1
 
 These are package-scoped capability surfaces, not ownership claims over mail,
 Obsidian content, or the website. An App action is addressed by both
-`package_id` and its action ref. Relay retains mail authority even when Persona
-exposes a mail triage proposal action.
+`package_id` and its action ref. MailX (and mail servers) retain mail authority
+even when Persona exposes a mail triage proposal action.
 
 The CLI implements proposal builders for publication, memo, mail triage, Inbox
 capture, and Obsidian notes. Its current proposal routes are:
@@ -131,16 +131,18 @@ backs up the original JSON, preserves records, and marks non-product records
 for source review. Existing approvals cannot admit those records into current
 context until their source dependencies have been supplied and checked.
 
-Relay mail memory is read through `opld` `app.contribution.read` via `opl_client`
-(`package_id: "opl-relay"`) at `personal.memory.v1#people` and `#search`, with the same Profile
-selector. Approved bounded evidence is not persisted by Persona. Missing Relay
-availability is a local diagnostic in a ready Persona read model; there is no
-database fallback. Cross-source derived state lives in `data/persona/workspace.json`.
-Names and aliases alone do not automatically merge source identities.
-Persona requires Relay's `source_policy.source_currentness_checked` and
-`only_approved_memory_included` claims, then checks each approved summary's
-`source_currentness` record. Stale summaries are excluded; currentness metadata
-is preserved in the projection instead of treating approval as permanent validity.
+Optional legacy Relay mail memory, when an installed `opl-relay` package is
+present, can still be read through `opld` `app.contribution.read` via
+`opl_client` (`package_id: "opl-relay"`) at `personal.memory.v1#people` and
+`#search` for backward compatibility; when MailX MCP is used as the default
+mail engine without Relay, unavailable Relay evidence stays a non-blocking
+diagnostic in a ready Persona read model, and Persona's own source-bound
+`people` / `memories` supply the relationship context. Cross-source derived
+state lives in `data/persona/workspace.json`. Names and aliases alone do not
+automatically merge source identities. For any legacy Relay source supplied,
+Persona still checks `source_policy.source_currentness_checked`,
+`only_approved_memory_included`, and `source_currentness`, excluding stale
+summaries.
 
 ### Collection read-model
 
@@ -247,14 +249,14 @@ the adapter's resource grant and the final readback remain distinct records.
 
 ## Inbox and Obsidian proposal contracts
 
-`mail.triage` consumes one validated mail evidence envelope (`relay_evidence` v2
-or MailX `mail_evidence` v1), an agent assessment, and Persona's private
-policy/context snapshots (`data/persona/knowledge-inputs.json` mapping
-`identity`, `team`, `projects`, and `mail_policy` to accepted Framework knowledge
-IDs); role selection, digest semantics, and failure rules live in
-[Mail Policy](mail-policy.md). Persona keeps Relay's refs-set digest or MailX's
-content digest solely as provenance and never turns a triage proposal into a
-mailbox write.
+`mail.triage` consumes one validated mail evidence envelope (MailX
+`mail_evidence` v1 by default, or legacy `relay_evidence` v2), an agent
+assessment, and Persona's private policy/context snapshots
+(`data/persona/knowledge-inputs.json` mapping `identity`, `team`, `projects`,
+and `mail_policy` to accepted Framework knowledge IDs); role selection, digest
+semantics, and failure rules live in [Mail Policy](mail-policy.md). Persona keeps
+MailX's content digest (or legacy Relay's refs-set digest) solely as provenance
+and never turns a triage proposal into a mailbox write.
 
 `inbox.py` stores `opl-persona-inbox.v1` at `data/persona/inbox/items.json`.
 Its item states are `staged`, `routed`, `consumed`, and `discarded`; route refs
@@ -386,10 +388,10 @@ and reusable personal profile fields remain a separate design in
 ## Runtime data
 
 `OPL_PROFILE_WORKSPACE` selects the user's single Profile Workspace. Persona
-stores its machine-maintained state under `<workspace>/data/persona`; Relay
-uses the sibling `<workspace>/data/relay`. When unset, Persona uses
-`~/OPL/profiles/<user>` and its `data/persona` child. The
-repository, installed plugin, and Package are never data authorities.
+stores its machine-maintained state under `<workspace>/data/persona`. When
+unset, Persona uses `~/OPL/profiles/<user>` and its `data/persona` child.
+MailX desktop and MailX MCP manage mailbox state separately; the repository,
+installed plugin, and Package are never data authorities.
 
 `setup init` creates control directories and handling policies. It leaves
 personal identity and preference bodies untouched; `--local-knowledge`

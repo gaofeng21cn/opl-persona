@@ -3,7 +3,7 @@
 Owner: `opl-persona`
 Purpose: `persona_mail_policy_boundary`
 State: `active_current`
-Machine boundary: 当前行为归 `runtime/opl_persona/policy.py`、`knowledge.py`、`core.py`、`opl-package.json` 与 `tests/test_policy.py` / `tests/test_core.py`。本文不能证明私有 Profile Workspace 可用、Plugin/Package installed current、App 已消费贡献或任何 mailbox mutation；邮件事实、草稿、发送和最终回读仍归 Relay 与邮件 owner。
+Machine boundary: 当前行为归 `runtime/opl_persona/policy.py`、`knowledge.py`、`core.py`、`opl-package.json` 与 `tests/test_policy.py` / `tests/test_core.py`。本文不能证明私有 Profile Workspace 可用、Plugin/Package installed current、App 已消费贡献或任何 mailbox mutation；邮件事实、草稿、发送和最终回读默认由 MailX MCP 与邮件服务器承担（保留旧 Relay `relay_evidence` 兼容路径）。
 
 OPL Persona interprets mail rules from the user's selected canonical knowledge
 sources. Rules, identity facts, team records, and project context may live in
@@ -13,11 +13,12 @@ revisions, and access grants under the shared
 Persona keeps role references in the Profile; it does not require another copy
 of the personal source documents.
 
-Relay (and MailX MCP) own mailbox facts, message identities (`email-store://`
-for Relay, `mailx://<account_id>/<email_id>` for MailX), drafts, sends, and
-receipts. Relay's facts-only `opl-relay-mail-triage-evidence.v2` bridge carries
-a refs-set provenance digest, not a policy content digest; MailX evidence uses
-`opl-mailx-mail-triage-evidence.v1` with a verified `sha256:` content digest.
+MailX MCP (default) owns mailbox facts, message identities
+(`mailx://<account_id>/<email_id>`), signatures, drafts, sends, and receipts.
+MailX evidence uses `opl-mailx-mail-triage-evidence.v1` with a verified
+`sha256:` content digest; legacy `opl-relay` (`email-store://` and facts-only
+`opl-relay-mail-triage-evidence.v2`) remains accepted solely for backward
+compatibility.
 
 ## Source selection
 
@@ -43,14 +44,14 @@ filename is not an implicit authority.
 For a draft, read `personal.context.v1#contexts` with `purpose=mail-drafting`.
 The academic-mail response pairs accepted policy bodies and their source revisions
 with approved memories for the scene and the selected person, if one was supplied.
-The mail backend (MailX MCP or OPL Relay) provides the original conversation,
-recipient routing, and draft/send execution. A user-approved correction can
-become a prospective policy change through
+The mail backend (MailX MCP by default; legacy OPL Relay compatible) provides
+the original conversation, recipient routing, and draft/send execution. A
+user-approved correction can become a prospective policy change through
 `communications.mail.v1#draft.feedback.propose`. The caller supplies the refs
-and fingerprints for the draft and corrected revision (such as
-`mailx-draft://<draftId>?revision=<rev>` or Relay workbench `writing_sample`
-refs). `this-draft` creates no proposal. `reuse` opens an ordinary note
-proposal for an existing selected policy at its current base hash. A pending
+and fingerprints for the draft and corrected revision (preferring
+`mailx-draft://<draftId>?revision=<rev>`; legacy Relay `writing_sample` refs
+remain supported). `this-draft` creates no proposal. `reuse` opens an ordinary
+note proposal for an existing selected policy at its current base hash. A pending
 proposal never enters drafting context. After the owner applies and accepts the
 revision, later reads use the new body.
 
@@ -101,12 +102,13 @@ validated refs-set digest separately as provenance metadata.
 
 ## Triage evidence
 
-Triage accepts exactly one verified mail evidence object (`relay_evidence`
-following `opl-relay-mail-triage-evidence.v2`, or `mail_evidence` following
-`opl-mailx-mail-triage-evidence.v1`) and one evidence-bound `assessment` object
-supplied by the calling agent. Persona validates the canonical `email-store://`
-or `mailx://` identity, headers, parsed recipient facts, content hashes, and
-read-only provenance before using it.
+Triage accepts exactly one verified mail evidence object (`mail_evidence`
+following `opl-mailx-mail-triage-evidence.v1` by default, or legacy
+`relay_evidence` following `opl-relay-mail-triage-evidence.v2`) and one
+evidence-bound `assessment` object supplied by the calling agent. Persona
+validates the canonical `mailx://` (or legacy `email-store://`) identity,
+headers, parsed recipient facts, content hashes, and read-only provenance before
+using it.
 
 Persona then reads selected `identity`, `team`, and `projects` sources through
 the same Framework boundary. Identity sources use Markdown fields such as
@@ -131,5 +133,5 @@ remain uncertain:
   judgment; Persona produces the proposal.
 
 All proposals retain `source_refs` and
-`approval.external_write_allowed: false`. Relay or another domain owner
+`approval.external_write_allowed: false`. MailX MCP or the domain owner
 performs any authorized external operation and reads back its result.

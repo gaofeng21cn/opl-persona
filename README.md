@@ -12,10 +12,10 @@
 
 OPL Persona helps one person keep mail, knowledge, professional context, and
 public-facing work connected without taking ownership away from the systems
-where that information belongs. It turns evidence from OPL Relay, the user's
-selected knowledge sources, and a lab website into reviewable proposals.
-Obsidian and ordinary Markdown directories can remain the canonical home of
-personal knowledge.
+where that information belongs. It turns evidence from MailX MCP (or legacy
+OPL Relay), the user's selected knowledge sources, and a lab website into
+reviewable proposals. Obsidian and ordinary Markdown directories can remain the
+canonical home of personal knowledge.
 
 It is designed for work that continues across conversations: keeping a
 relationship-aware mail response grounded in prior evidence, turning a new
@@ -30,9 +30,9 @@ memo from the context already available to the PI.
   assessed, organized, or turned into an action.
 - Produces reviewable proposals for mail triage, Obsidian notes, and website
   updates, with source references and policy context.
-- Keeps external writes under the authority of their owner: MailX MCP or OPL
-  Relay handles mail facts, drafts, sending, and receipts; Obsidian owns notes;
-  and the website repository owns publication and deployment.
+- Keeps external writes under the authority of their owner: MailX MCP (default;
+  legacy OPL Relay compatible) handles mail facts, drafts, sending, and receipts;
+  Obsidian owns notes; and the website repository owns publication and deployment.
 
 Persona is a judgment and coordination layer. It is not a replacement mail
 client, a second Obsidian vault, or a website CMS.
@@ -43,9 +43,10 @@ are derived context bound to accepted source versions. Framework checks their
 sources before memory approval and every context assembly; expired, changed,
 missing or revoked sources are excluded with a diagnostic. Management includes
 candidates by default and can show forgotten entries, while invalid derived
-content is withheld until its sources are repaired. Relay mail memory is read through
-its public Package ABI, never its database. Triage, capture and note proposals
-persist across CLI runs; inspect/approve/reject bind their exact digest.
+content is withheld until its sources are repaired. Relationship context uses
+source-bound Persona records (with read-only Package ABI support retained for
+legacy Relay memory). Triage, capture and note proposals persist across CLI runs;
+inspect/approve/reject bind their exact digest.
 Obsidian application needs a separate, exact resource grant grounded in user authorization and
 returns a persisted authority readback. Review never authorizes send/publish.
 
@@ -85,7 +86,6 @@ them; local notes are optional. A typical workspace is:
 ├── templates/          # Reusable personal templates
 ├── exports/            # Explicit user-facing outputs
 └── data/
-    ├── relay/          # Mail evidence, drafts, memory, and sync state
     └── persona/        # Role refs, derived context, inbox, proposals, and receipts
 ```
 
@@ -139,7 +139,8 @@ opl-persona --json binding check --id my-knowledge
 ```
 
 Persona does not read the vault during binding setup. Configure mail separately
-with OPL Relay using the same Profile Workspace.
+through MailX desktop with MailX MCP enabled (`mailx_*` tools); legacy OPL
+Relay profiles remain backward-compatible under the same Profile Workspace.
 
 These Resource Bindings serve note adapters. Accepted knowledge identities,
 versions and read grants use the Framework's shared source mechanism; a Persona
