@@ -25,12 +25,88 @@ from .paths import PersonaPaths
 
 KNOWLEDGE_DOMAIN = "persona"
 MAX_SOURCE_BYTES = 256 * 1024
+_MAX_FRONTMATTER_BYTES = 8192
 _KNOWLEDGE_ID_RE = re.compile(r"[a-z][a-z0-9._-]*")
 _SHA256_RE = re.compile(r"sha256:[a-f0-9]{64}")
+_FRONTMATTER_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+:[ \t]*(?:.*)?$")
+_FRONTMATTER_LIST_RE = re.compile(r"^[ \t]*-[ \t]+.*$")
+_FRONTMATTER_CONT_RE = re.compile(r"^[ \t]+\S.*$")
 
 
 def _sha256_bytes(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def strip_markdown_frontmatter(data: bytes) -> tuple[bytes, bytes]:
+    """Split a bounded, valid leading YAML frontmatter prefix from canonical body bytes.
+
+    Fail closed on malformed, unclosed, oversized, or non-YAML blocks by returning (b"", data).
+    """
+    first_nl = data.find(b"\n")
+    if first_nl == -1 or data[:first_nl].rstrip(b"\r") != b"---":
+        return b"", data
+    limit = min(len(data), _MAX_FRONTMATTER_BYTES)
+    pos = first_nl + 1
+    close_after_nl: int | None = None
+    lines_raw: list[bytes] = []
+    while pos < limit:
+        next_nl = data.find(b"\n", pos)
+        if next_nl == -1:
+            line_end = len(data)
+            after = len(data)
+        else:
+            line_end = next_nl
+            after = next_nl + 1
+        if after > _MAX_FRONTMATTER_BYTES:
+            return b"", data
+        raw_line = data[pos:line_end].rstrip(b"\r")
+        if raw_line == b"---":
+            close_after_nl = after
+            break
+        lines_raw.append(raw_line)
+        pos = after
+    if close_after_nl is None:
+        return b"", data
+    has_key = False
+    for raw_line in lines_raw:
+        try:
+            text_line = raw_line.decode("utf-8")
+        except UnicodeDecodeError:
+            return b"", data
+        stripped = text_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _FRONTMATTER_KEY_RE.match(text_line):
+            has_key = True
+        elif has_key and (_FRONTMATTER_LIST_RE.match(text_line) or _FRONTMATTER_CONT_RE.match(text_line)):
+            continue
+        else:
+            return b"", data
+    if not has_key:
+        return b"", data
+    body_start = close_after_nl
+    if data[body_start:body_start + 2] == b"\r\n":
+        body_start += 2
+    elif data[body_start:body_start + 1] == b"\n":
+        body_start += 1
+    return data[:body_start], data[body_start:]
+
+
+def _canonical_body(data: bytes) -> tuple[bytes, bytes, str]:
+    prefix, canonical = strip_markdown_frontmatter(data)
+    body = canonical if prefix else data
+    return prefix, body, _sha256_bytes(body)
+
+
+def _verify_body_bytes(raw_bytes: bytes, expected_sha: object) -> tuple[bytes, str] | None:
+    if not isinstance(expected_sha, str) or not _SHA256_RE.fullmatch(expected_sha):
+        return None
+    if _sha256_bytes(raw_bytes) == expected_sha:
+        return raw_bytes, expected_sha
+    prefix, canonical_body = strip_markdown_frontmatter(raw_bytes)
+    if prefix and _sha256_bytes(canonical_body) == expected_sha:
+        return canonical_body, expected_sha
+    return None
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -81,11 +157,19 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def _bindings_path(paths: PersonaPaths) -> Path:
-    return paths.workspace / "shared/memory/knowledge-bindings.json"
+    return _bindings_path_for(paths.workspace)
+
+
+def _bindings_path_for(workspace_root: Path) -> Path:
+    return workspace_root / "shared/memory/knowledge-bindings.json"
 
 
 def _load_bindings(paths: PersonaPaths) -> list[dict[str, Any]]:
-    bpath = _bindings_path(paths)
+    return _load_bindings_for(paths.workspace)
+
+
+def _load_bindings_for(workspace_root: Path) -> list[dict[str, Any]]:
+    bpath = _bindings_path_for(workspace_root)
     if not bpath.is_file():
         raise FileNotFoundError("knowledge_bindings_unavailable")
     payload = json.loads(bpath.read_text(encoding="utf-8"))
@@ -99,20 +183,30 @@ def _parse_iso(ts: str) -> datetime:
 
 
 def _resolve_registry_ref(paths: PersonaPaths, ref: str) -> Path:
+    return _resolve_registry_ref_for(paths.workspace, ref)
+
+
+def _resolve_registry_ref_for(workspace_root: Path, ref: str) -> Path:
     candidate = Path(ref)
     if not candidate.is_absolute():
-        candidate = paths.workspace / candidate
+        candidate = workspace_root / candidate
     return candidate.resolve(strict=True)
 
 
 def _find_source_grant(
     source: dict[str, Any],
-    paths: PersonaPaths,
+    paths: PersonaPaths | None,
     scope_id: str | None,
     *,
     require_write: bool = False,
+    domain: str | None = KNOWLEDGE_DOMAIN,
+    workspace_root: Path | None = None,
 ) -> bool:
-    ws_resolved = paths.workspace.resolve(strict=False)
+    if workspace_root is None:
+        if paths is None:
+            raise ValueError("workspace_root or paths is required")
+        workspace_root = paths.workspace
+    ws_resolved = workspace_root.resolve(strict=False)
     for grant in source.get("grants", []):
         if not isinstance(grant, dict):
             continue
@@ -120,7 +214,9 @@ def _find_source_grant(
         if not isinstance(grant_ws, str) or Path(grant_ws).resolve(strict=False) != ws_resolved:
             continue
         domains = grant.get("write_domains" if require_write else "domains", [])
-        if not isinstance(domains, list) or KNOWLEDGE_DOMAIN not in domains:
+        if not isinstance(domains, list) or not domains:
+            continue
+        if domain is not None and domain not in domains:
             continue
         scope_ids = grant.get("scope_ids")
         if scope_id and isinstance(scope_ids, list) and scope_id not in scope_ids:
@@ -141,18 +237,83 @@ def _resolve_body_path(source: dict[str, Any], body_ref: dict[str, Any]) -> Path
     return target
 
 
-def _lookup_item(
+def _validate_item_entry(
+    reg_entry: dict[str, Any],
+    sources: dict[Any, dict[str, Any]],
+    item: dict[str, Any],
+    *,
+    workspace_root: Path,
+    domain: str | None,
+    require_write: bool,
+    now_dt: datetime,
+    verify_digest: bool = True,
+) -> tuple[dict[str, Any], Path, str, bytes]:
+    knowledge_id = str(item.get("knowledge_id", ""))
+    if item.get("status") != "active":
+        raise ValueError(f"source_revoked:{knowledge_id}")
+    app = item.get("applicability", {})
+    if domain is not None and isinstance(app, dict) and app.get("domains") and domain not in app["domains"]:
+        raise ValueError(f"source_unauthorized:{knowledge_id}")
+    body_ref = item.get("body_ref")
+    if not isinstance(body_ref, dict):
+        raise ValueError(f"source_missing:{knowledge_id}")
+    source_id = body_ref.get("source_id")
+    source = sources.get(source_id)
+    if not source:
+        raise ValueError(f"source_missing:{knowledge_id}")
+    if source.get("status") != "active":
+        raise ValueError(f"source_revoked:{knowledge_id}")
+    allowed_sources = reg_entry.get("source_ids")
+    if isinstance(allowed_sources, list) and source_id not in allowed_sources:
+        raise ValueError(f"source_unauthorized:{knowledge_id}")
+    scope = item.get("scope", {})
+    scope_id = scope.get("id") if isinstance(scope, dict) else None
+    allowed_scopes = reg_entry.get("scope_ids")
+    if scope_id and isinstance(allowed_scopes, list) and scope_id not in allowed_scopes:
+        raise ValueError(f"source_unauthorized:{knowledge_id}")
+    if not _find_source_grant(
+        source,
+        None,
+        scope_id,
+        require_write=require_write,
+        domain=domain,
+        workspace_root=workspace_root,
+    ):
+        raise ValueError(f"source_unauthorized:{knowledge_id}")
+    if require_write and source.get("writable") is not True:
+        raise ValueError(f"source_readonly:{knowledge_id}")
+    next_review = item.get("next_review_at")
+    if isinstance(next_review, str) and next_review:
+        if _parse_iso(next_review) < now_dt:
+            raise ValueError(f"source_expired:{knowledge_id}")
+    body_path = _resolve_body_path(source, body_ref)
+    raw_bytes = body_path.read_bytes()
+    if verify_digest:
+        verified = _verify_body_bytes(raw_bytes, body_ref.get("sha256"))
+        if verified is None:
+            raise ValueError(f"source_drifted:{knowledge_id}")
+        verified_bytes, actual_sha = verified
+    else:
+        _, verified_bytes, actual_sha = _canonical_body(raw_bytes)
+    return source, body_path, actual_sha, verified_bytes
+
+
+def _lookup_item_with_body(
     knowledge_id: str,
     paths: PersonaPaths,
     *,
     require_write: bool = False,
-) -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any], Path, str]:
+    domain: str | None = KNOWLEDGE_DOMAIN,
+    workspace_root: Path | None = None,
+    verify_digest: bool = True,
+) -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any], Path, str, bytes]:
+    target_ws = workspace_root or paths.workspace
     now_dt = datetime.now(timezone.utc)
-    for reg_entry in _load_bindings(paths):
+    for reg_entry in _load_bindings_for(target_ws):
         reg_ref = reg_entry.get("registry_ref")
         if not isinstance(reg_ref, str) or not reg_ref:
             continue
-        reg_path = _resolve_registry_ref(paths, reg_ref)
+        reg_path = _resolve_registry_ref_for(target_ws, reg_ref)
         registry = json.loads(reg_path.read_text(encoding="utf-8"))
         if not isinstance(registry, dict):
             continue
@@ -160,43 +321,30 @@ def _lookup_item(
         for item in registry.get("items", []):
             if not isinstance(item, dict) or item.get("knowledge_id") != knowledge_id:
                 continue
-            if item.get("status") != "active":
-                raise ValueError(f"source_revoked:{knowledge_id}")
-            app = item.get("applicability", {})
-            if isinstance(app, dict) and app.get("domains") and KNOWLEDGE_DOMAIN not in app["domains"]:
-                raise ValueError(f"source_unauthorized:{knowledge_id}")
-            next_review = item.get("next_review_at")
-            if isinstance(next_review, str) and next_review:
-                if _parse_iso(next_review) < now_dt:
-                    raise ValueError(f"source_expired:{knowledge_id}")
-            body_ref = item.get("body_ref")
-            if not isinstance(body_ref, dict):
-                raise ValueError(f"source_missing:{knowledge_id}")
-            source_id = body_ref.get("source_id")
-            source = sources.get(source_id)
-            if not source:
-                raise ValueError(f"source_missing:{knowledge_id}")
-            if source.get("status") != "active":
-                raise ValueError(f"source_revoked:{knowledge_id}")
-            allowed_sources = reg_entry.get("source_ids")
-            if isinstance(allowed_sources, list) and source_id not in allowed_sources:
-                raise ValueError(f"source_unauthorized:{knowledge_id}")
-            scope = item.get("scope", {})
-            scope_id = scope.get("id") if isinstance(scope, dict) else None
-            allowed_scopes = reg_entry.get("scope_ids")
-            if scope_id and isinstance(allowed_scopes, list) and scope_id not in allowed_scopes:
-                raise ValueError(f"source_unauthorized:{knowledge_id}")
-            if not _find_source_grant(source, paths, scope_id, require_write=require_write):
-                raise ValueError(f"source_unauthorized:{knowledge_id}")
-            if require_write and source.get("writable") is not True:
-                raise ValueError(f"source_readonly:{knowledge_id}")
-            body_path = _resolve_body_path(source, body_ref)
-            body_bytes = body_path.read_bytes()
-            actual_sha = _sha256_bytes(body_bytes)
-            if actual_sha != body_ref.get("sha256"):
-                raise ValueError(f"source_drifted:{knowledge_id}")
-            return reg_path, registry, item, source, body_path, actual_sha
+            source, body_path, actual_sha, verified_bytes = _validate_item_entry(
+                reg_entry,
+                sources,
+                item,
+                workspace_root=target_ws,
+                domain=domain,
+                require_write=require_write,
+                now_dt=now_dt,
+                verify_digest=verify_digest,
+            )
+            return reg_path, registry, item, source, body_path, actual_sha, verified_bytes
     raise ValueError(f"source_missing:{knowledge_id}")
+
+
+def _lookup_item(
+    knowledge_id: str,
+    paths: PersonaPaths,
+    *,
+    require_write: bool = False,
+) -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any], Path, str]:
+    reg_path, registry, item, source, body_path, actual_sha, _ = _lookup_item_with_body(
+        knowledge_id, paths, require_write=require_write
+    )
+    return reg_path, registry, item, source, body_path, actual_sha
 
 
 def _notify_daemon_writeback(paths: PersonaPaths, method: str, params: dict[str, Any]) -> None:
@@ -370,9 +518,15 @@ def apply_knowledge_writeback(paths: PersonaPaths, proposal_id: str) -> dict[str
     )
     if current_sha != record["expected_sha256"]:
         raise ValueError("knowledge source changed before writeback apply")
+    existing_prefix = b""
+    if body_path.is_file():
+        existing_prefix, _ = strip_markdown_frontmatter(body_path.read_bytes())
     replacement_bytes = record["replacement_utf8"].encode("utf-8")
-    new_sha = _sha256_bytes(replacement_bytes)
-    _atomic_write_bytes(body_path, replacement_bytes)
+    rep_prefix, rep_body = strip_markdown_frontmatter(replacement_bytes)
+    canonical_bytes = rep_body if rep_prefix else replacement_bytes
+    written_bytes = (existing_prefix + replacement_bytes) if (not rep_prefix and existing_prefix) else replacement_bytes
+    new_sha = _sha256_bytes(canonical_bytes)
+    _atomic_write_bytes(body_path, written_bytes)
     item["body_ref"]["sha256"] = new_sha
     item["reviewed_at"] = review["reviewed_at"]
     item["next_review_at"] = review["next_review_at"]
@@ -402,9 +556,10 @@ def register_knowledge_source(
     expected_body_path: Path,
 ) -> dict[str, Any]:
     body_bytes = expected_body_path.read_bytes()
-    actual_sha = _sha256_bytes(body_bytes)
-    if actual_sha != expected_sha256:
+    verified = _verify_body_bytes(body_bytes, expected_sha256)
+    if verified is None:
         raise ValueError("registered body digest differs from expected_sha256")
+    actual_sha = verified[1]
     reg_ref = registration.get("registry_ref")
     if not isinstance(reg_ref, str) or not reg_ref:
         raise ValueError("registration missing registry_ref")
@@ -428,8 +583,9 @@ def read_knowledge_source(knowledge_id: str, paths: PersonaPaths) -> dict[str, s
     if not isinstance(knowledge_id, str) or not _KNOWLEDGE_ID_RE.fullmatch(knowledge_id):
         raise ValueError("knowledge_id is invalid")
     try:
-        _reg_path, _registry, item, _source, body_path, actual_sha = _lookup_item(knowledge_id, paths)
-        body = body_path.read_bytes()
+        _reg_path, _registry, item, _source, _body_path, actual_sha, body = _lookup_item_with_body(
+            knowledge_id, paths
+        )
         if not 0 < len(body) <= MAX_SOURCE_BYTES:
             raise ValueError("knowledge source size out of bounds")
         content = body.decode("utf-8")
@@ -444,6 +600,268 @@ def read_knowledge_source(knowledge_id: str, paths: PersonaPaths) -> dict[str, s
         }
     except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"knowledge source {knowledge_id} requires current Framework readback") from exc
+
+
+def list_knowledge_sources(
+    paths: PersonaPaths,
+    *,
+    domain: str | None = None,
+    workspace_root: Path | None = None,
+) -> dict[str, Any]:
+    """Enumerate sanitized knowledge source status and review debt for a workspace/domain."""
+    target_ws = (workspace_root or paths.workspace).resolve(strict=False)
+    target_domain = domain or KNOWLEDGE_DOMAIN
+    try:
+        reg_entries = _load_bindings_for(target_ws)
+    except FileNotFoundError:
+        return {"knowledge_sources": {"items": [], "quality_debt": ["knowledge_sources_not_bound"]}}
+
+    now_dt = datetime.now(timezone.utc)
+    seen_ids: set[str] = set()
+    items: list[dict[str, Any]] = []
+    debt_set: set[str] = set()
+    debt_prefix_map = {
+        "source_expired": "knowledge_review_overdue",
+        "source_drifted": "knowledge_source_drifted",
+        "source_unauthorized": "knowledge_source_unauthorized",
+        "source_revoked": "knowledge_source_unauthorized",
+        "source_missing": "knowledge_source_unavailable",
+    }
+
+    for reg_entry in reg_entries:
+        reg_ref = reg_entry.get("registry_ref")
+        if not isinstance(reg_ref, str) or not reg_ref:
+            continue
+        reg_path = _resolve_registry_ref_for(target_ws, reg_ref)
+        registry = json.loads(reg_path.read_text(encoding="utf-8"))
+        if not isinstance(registry, dict):
+            continue
+        sources = {s.get("source_id"): s for s in registry.get("sources", []) if isinstance(s, dict)}
+        allowed_sources = reg_entry.get("source_ids")
+        allowed_scopes = reg_entry.get("scope_ids")
+        for item in registry.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            kid = item.get("knowledge_id")
+            if not isinstance(kid, str) or not kid:
+                continue
+            body_ref = item.get("body_ref")
+            source_id = body_ref.get("source_id") if isinstance(body_ref, dict) else None
+            scope = item.get("scope") if isinstance(item.get("scope"), dict) else {}
+            scope_id = scope.get("id") if isinstance(scope, dict) else None
+            app = item.get("applicability") if isinstance(item.get("applicability"), dict) else {}
+            app_domains = app.get("domains") if isinstance(app, dict) else None
+            if isinstance(allowed_sources, list) and source_id not in allowed_sources:
+                continue
+            if scope_id and isinstance(allowed_scopes, list) and scope_id not in allowed_scopes:
+                continue
+            if isinstance(app_domains, list) and app_domains and target_domain not in app_domains:
+                continue
+            if kid in seen_ids:
+                continue
+            seen_ids.add(kid)
+            try:
+                _src, _bp, actual_sha, _body = _validate_item_entry(
+                    reg_entry,
+                    sources,
+                    item,
+                    workspace_root=target_ws,
+                    domain=target_domain,
+                    require_write=False,
+                    now_dt=now_dt,
+                    verify_digest=True,
+                )
+            except ValueError as exc:
+                reason, _sep, _suffix = str(exc).partition(":")
+                mapped = debt_prefix_map.get(reason, "knowledge_source_unavailable")
+                debt_set.add(f"{mapped}:{kid}")
+                continue
+            except OSError:
+                debt_set.add(f"knowledge_source_unavailable:{kid}")
+                continue
+            items.append({
+                "knowledge_id": kid,
+                "title": item.get("title") or kid,
+                "content_kind": item.get("content_kind") or "",
+                "scope": scope,
+                "source_id": source_id or "",
+                "source_ref": body_ref.get("ref", "") if isinstance(body_ref, dict) else "",
+                "reviewed_at": item.get("reviewed_at") or "",
+                "next_review_at": item.get("next_review_at") or "",
+                "sha256": actual_sha,
+            })
+
+    items.sort(key=lambda entry: str(entry.get("knowledge_id", "")))
+    return {"knowledge_sources": {"items": items, "quality_debt": sorted(debt_set)}}
+
+
+def accept_source_revision(
+    knowledge_id: str,
+    paths: PersonaPaths,
+    *,
+    expected_sha256: str,
+    reviewer: str,
+    review_ref: str,
+    reviewed_at: str | None = None,
+    next_review_at: str | None = None,
+    reason: str = "",
+    domain: str | None = None,
+    workspace_root: Path | None = None,
+) -> dict[str, Any]:
+    """Accept an owner-reviewed revision using canonical body CAS hashing without resetting due dates."""
+    if not isinstance(knowledge_id, str) or not _KNOWLEDGE_ID_RE.fullmatch(knowledge_id):
+        raise ValueError("knowledge_id is invalid")
+    if not isinstance(expected_sha256, str) or not _SHA256_RE.fullmatch(expected_sha256):
+        raise ValueError("expected_sha256 must be a sha256 digest")
+    reviewer_text = reviewer.strip()
+    review_ref_text = review_ref.strip()
+    if not reviewer_text or not review_ref_text:
+        raise ValueError("reviewer and review_ref must be non-empty")
+
+    reviewed_ts = reviewed_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    target_ws = (workspace_root or paths.workspace).resolve(strict=False)
+    for reg_entry in _load_bindings_for(target_ws):
+        reg_ref = reg_entry.get("registry_ref")
+        if not isinstance(reg_ref, str) or not reg_ref:
+            continue
+        reg_path = _resolve_registry_ref_for(target_ws, reg_ref)
+        before_registry_bytes = reg_path.read_bytes()
+        registry = json.loads(before_registry_bytes.decode("utf-8"))
+        if not isinstance(registry, dict):
+            continue
+        sources = {s.get("source_id"): s for s in registry.get("sources", []) if isinstance(s, dict)}
+        for item in registry.get("items", []):
+            if not isinstance(item, dict) or item.get("knowledge_id") != knowledge_id:
+                continue
+            if item.get("status") != "active":
+                raise ValueError(f"source_revoked:{knowledge_id}")
+            app = item.get("applicability", {})
+            app_domains = app.get("domains") if isinstance(app, dict) else None
+            if domain is not None and isinstance(app_domains, list) and app_domains and domain not in app_domains:
+                raise ValueError(f"source_unauthorized:{knowledge_id}")
+            body_ref = item.get("body_ref")
+            if not isinstance(body_ref, dict):
+                raise ValueError(f"source_missing:{knowledge_id}")
+            source_id = body_ref.get("source_id")
+            source = sources.get(source_id)
+            if not source:
+                raise ValueError(f"source_missing:{knowledge_id}")
+            if source.get("status") != "active":
+                raise ValueError(f"source_revoked:{knowledge_id}")
+            allowed_sources = reg_entry.get("source_ids")
+            if isinstance(allowed_sources, list) and source_id not in allowed_sources:
+                raise ValueError(f"source_unauthorized:{knowledge_id}")
+            scope = item.get("scope", {})
+            scope_id = scope.get("id") if isinstance(scope, dict) else None
+            allowed_scopes = reg_entry.get("scope_ids")
+            if scope_id and isinstance(allowed_scopes, list) and scope_id not in allowed_scopes:
+                raise ValueError(f"source_unauthorized:{knowledge_id}")
+            if not _find_source_grant(
+                source,
+                paths,
+                scope_id,
+                require_write=False,
+                domain=domain,
+                workspace_root=target_ws,
+            ):
+                raise ValueError(f"source_unauthorized:{knowledge_id}")
+            body_path = _resolve_body_path(source, body_ref)
+            _, _, canonical_sha = _canonical_body(body_path.read_bytes())
+            if canonical_sha != expected_sha256:
+                raise ValueError(
+                    f"expected_sha256 mismatch for {knowledge_id}: current canonical digest is {canonical_sha}"
+                )
+            before_sha = body_ref.get("sha256")
+            item["body_ref"] = {**body_ref, "sha256": canonical_sha}
+            item["reviewed_at"] = reviewed_ts
+            if next_review_at is not None:
+                item["next_review_at"] = next_review_at
+            effective_next_review = item.get("next_review_at")
+            op_seed = json.dumps(
+                {
+                    "knowledge_id": knowledge_id,
+                    "before_sha256": before_sha,
+                    "after_sha256": canonical_sha,
+                    "reviewed_at": reviewed_ts,
+                    "review_ref": review_ref_text,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            op_id = hashlib.sha256(op_seed).hexdigest()
+            review_dir = paths.workspace / "shared/memory/knowledge-source-reviews" / op_id
+            review_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(review_dir / "before-registry.json", before_registry_bytes)
+            _atomic_write_json(reg_path, registry)
+            after_registry_sha = _sha256_bytes(reg_path.read_bytes())
+            before_registry_sha = _sha256_bytes(before_registry_bytes)
+            review_sha = _sha256_bytes(
+                json.dumps(
+                    {
+                        "reviewer": reviewer_text,
+                        "review_ref": review_ref_text,
+                        "reviewed_at": reviewed_ts,
+                        "reason": reason,
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            )
+            intent_payload = {
+                "before_registry_sha256": before_registry_sha,
+                "after_registry_sha256": after_registry_sha,
+                "before_sha256": before_sha,
+                "after_sha256": canonical_sha,
+                "identity": {
+                    "knowledge_id": knowledge_id,
+                    "domain_id": domain or (app_domains[0] if isinstance(app_domains, list) and app_domains else KNOWLEDGE_DOMAIN),
+                    "workspace_root": str(target_ws),
+                    "reviewer": reviewer_text,
+                    "review_ref": review_ref_text,
+                    "reviewed_at": reviewed_ts,
+                    "next_review_at": effective_next_review,
+                },
+                "registry_ref": str(reg_path),
+                "review": {
+                    "surface_kind": "opl_knowledge_owner_review",
+                    "version": "knowledge-owner-review.v2",
+                    "decision": "accepted",
+                    "reviewer": reviewer_text,
+                    "review_ref": review_ref_text,
+                    "reviewed_at": reviewed_ts,
+                    "next_review_at": effective_next_review,
+                    "reason": reason,
+                },
+            }
+            receipt_payload = {
+                "surface_kind": "opl_knowledge_writeback_receipt",
+                "version": "knowledge-writeback-receipt.v2",
+                "status": "source_reviewed",
+                "knowledge_id": knowledge_id,
+                "source_id": source_id,
+                "source_ref": body_ref.get("ref", ""),
+                "scope": scope,
+                "content_kind": item.get("content_kind", ""),
+                "before_sha256": before_sha,
+                "after_sha256": canonical_sha,
+                "registry_sha256": after_registry_sha,
+                "reviewer": reviewer_text,
+                "review_ref": review_ref_text,
+                "review_sha256": review_sha,
+                "applied_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+            }
+            _atomic_write_json(review_dir / "intent.json", intent_payload)
+            _atomic_write_json(review_dir / "receipt.json", receipt_payload)
+            return {
+                "status": "source_reviewed",
+                "knowledge_id": knowledge_id,
+                "before_sha256": before_sha,
+                "after_sha256": canonical_sha,
+                "reviewed_at": reviewed_ts,
+                "next_review_at": effective_next_review,
+                "receipt_path": str(review_dir / "receipt.json"),
+            }
+    raise ValueError(f"source_missing:{knowledge_id}")
 
 
 def source_dependencies(value: object) -> list[dict[str, str]]:

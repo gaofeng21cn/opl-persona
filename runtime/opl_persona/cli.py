@@ -17,6 +17,7 @@ from .core import (
     dump_json,
 )
 from .paths import PersonaPaths
+from .knowledge import accept_source_revision, list_knowledge_sources
 from .proposals import ProposalStore
 from .tasks import TASK_ACTIONS, TASKS_REF
 from .workspace import WorkspaceStore, workspace_lock
@@ -134,6 +135,21 @@ def build_parser() -> argparse.ArgumentParser:
         for action in WORKSPACE_COMMANDS[group]:
             command = actions.add_parser(action)
             command.add_argument("--input", required=action != "list", help="JSON file or - for stdin")
+    knowledge = sub.add_parser("knowledge", help="查询知识源状态或接受已审阅的知识源修订")
+    knowledge_actions = knowledge.add_subparsers(dest="knowledge_action", required=True)
+    k_sources = knowledge_actions.add_parser("sources", help="只读列出当前或指定工作区/域的知识状态")
+    k_sources.add_argument("--workspace", default=None, help="目标工作区根目录")
+    k_sources.add_argument("--domain", default=None, help="目标消费域（默认 persona）")
+    k_review = knowledge_actions.add_parser("review-source", help="基于规范正文 CAS 摘要提交知识源审阅接受")
+    k_review.add_argument("--knowledge-id", required=True)
+    k_review.add_argument("--expected-sha256", required=True)
+    k_review.add_argument("--reviewer", required=True)
+    k_review.add_argument("--review-ref", required=True)
+    k_review.add_argument("--reviewed-at", default=None)
+    k_review.add_argument("--next-review-at", default=None)
+    k_review.add_argument("--reason", default="")
+    k_review.add_argument("--workspace", default=None)
+    k_review.add_argument("--domain", default=None)
     return parser
 
 
@@ -183,6 +199,28 @@ def main(argv: list[str] | None = None) -> int:
                 result = {"ok": True, "catalog": registry.connector_catalog(args.package_id)}
             else:
                 result = {"ok": True, "issue": registry.github_issue(args.repo, args.number)}
+        elif args.command == "knowledge":
+            ws_root = Path(args.workspace).expanduser().resolve() if args.workspace else None
+            if args.knowledge_action == "sources":
+                result = {
+                    "ok": True,
+                    **list_knowledge_sources(paths, domain=args.domain, workspace_root=ws_root),
+                }
+            else:
+                with workspace_lock(paths):
+                    review_result = accept_source_revision(
+                        args.knowledge_id,
+                        paths,
+                        expected_sha256=args.expected_sha256,
+                        reviewer=args.reviewer,
+                        review_ref=args.review_ref,
+                        reviewed_at=args.reviewed_at,
+                        next_review_at=args.next_review_at,
+                        reason=args.reason,
+                        domain=args.domain,
+                        workspace_root=ws_root,
+                    )
+                result = {"ok": True, **review_result}
         elif args.command == "binding":
             if args.binding_handler == "list":
                 result = {

@@ -6,7 +6,19 @@ from pathlib import Path
 
 import pytest
 
-from opl_persona.knowledge import read_knowledge_source, source_dependencies, verify_knowledge_dependencies
+from opl_persona.cli import main as cli_main
+from opl_persona.knowledge import (
+    accept_source_revision,
+    apply_knowledge_writeback,
+    list_knowledge_sources,
+    propose_knowledge_writeback,
+    read_knowledge_source,
+    review_knowledge_writeback,
+    source_dependencies,
+    strip_markdown_frontmatter,
+    verify_knowledge_dependencies,
+)
+from opl_persona.paths import PersonaPaths
 from opl_persona.workspace import WORKSPACE_SCHEMA, WorkspaceStore
 
 
@@ -238,3 +250,137 @@ def test_symlink_body_escaping_source_root_is_rejected(store):
     with pytest.raises(ValueError, match="requires current Framework readback"):
         read_knowledge_source("owner.test", store.paths)
     assert verify_knowledge_dependencies({"owner.test": digest}, store.paths)["valid"] is False
+
+
+def test_canonical_frontmatter_decoupling_preserves_verification_and_catches_body_edits(store):
+    body = "# Research principle\nEvidence precedes interpretation.\n"
+    note, digest = _seed_registry(store.paths.workspace, knowledge_id="owner.research.design", content=body)
+    fm_v1 = "---\nrole: principle\ndomain: academic\naliases:\n- ResearchP\n---\n\n"
+    note.write_text(fm_v1 + body, encoding="utf-8")
+
+    readback = read_knowledge_source("owner.research.design", store.paths)
+    assert readback["sha256"] == digest
+    assert readback["content"] == body
+    assert verify_knowledge_dependencies({"owner.research.design": digest}, store.paths) == {"valid": True, "issues": []}
+
+    fm_v2 = "---\nrole: principle\ndomain: academic\nstatus: active\naliases:\n- ResearchP\n- RP2\n---\n\n"
+    note.write_text(fm_v2 + body, encoding="utf-8")
+    assert verify_knowledge_dependencies({"owner.research.design": digest}, store.paths) == {"valid": True, "issues": []}
+
+    note.write_text(fm_v2 + body + "Edited line.\n", encoding="utf-8")
+    assert verify_knowledge_dependencies({"owner.research.design": digest}, store.paths) == {
+        "valid": False,
+        "issues": ["source_drifted:owner.research.design"],
+    }
+    with pytest.raises(ValueError, match="requires current Framework readback"):
+        read_knowledge_source("owner.research.design", store.paths)
+
+
+@pytest.mark.parametrize("malformed", [
+    b"---\nrole: principle\n# unclosed block\n",
+    b"---\nplain text line without key\n---\n\nBody\n",
+    b"---\nrole: principle\npadding: " + (b"x" * 9000) + b"\n---\n\nBody\n",
+])
+def test_strip_markdown_frontmatter_fails_closed_on_malformed_headers(malformed):
+    prefix, body = strip_markdown_frontmatter(malformed)
+    assert prefix == b""
+    assert body == malformed
+
+
+def test_writeback_preserves_obsidian_frontmatter_and_hashes_canonical_body(store):
+    initial_body = "# Policy v1\nOld rule.\n"
+    note, _ = _seed_registry(store.paths.workspace, knowledge_id="owner.research.design", content=initial_body)
+    frontmatter = "---\nrole: policy\ndomain: academic\naliases:\n- MyPolicy\n---\n\n"
+    note.write_text(frontmatter + initial_body, encoding="utf-8")
+
+    proposal = propose_knowledge_writeback(
+        "owner.research.design",
+        store.paths,
+        b"# Policy v2\nUpdated rule.\n",
+        source_refs=["review://owner/v2"],
+    )
+    review_knowledge_writeback(
+        store.paths,
+        proposal["proposal_id"],
+        approval_ref="approval://owner/v2",
+        reviewer="owner",
+        reviewed_at="2026-11-30T00:00:00Z",
+        next_review_at="2027-05-01T00:00:00Z",
+    )
+    applied = apply_knowledge_writeback(store.paths, proposal["proposal_id"])
+    expected_canonical = "sha256:" + hashlib.sha256(b"# Policy v2\nUpdated rule.\n").hexdigest()
+    assert applied["sha256"] == expected_canonical
+    assert note.read_text(encoding="utf-8") == frontmatter + "# Policy v2\nUpdated rule.\n"
+    assert read_knowledge_source("owner.research.design", store.paths)["content"] == "# Policy v2\nUpdated rule.\n"
+
+
+def test_list_and_accept_source_revision_preserve_overdue_dates_and_enforce_cas(store, capsys):
+    body = "# Current principle\n"
+    note, _ = _seed_registry(
+        store.paths.workspace,
+        knowledge_id="owner.research.design",
+        content=body,
+        next_review_at="2099-01-01T00:00:00Z",
+    )
+    reg_path = store.paths.workspace / "shared" / "memory" / "sources.json"
+    registry = json.loads(reg_path.read_text(encoding="utf-8"))
+    overdue_file = note.parent / "state.md"
+    overdue_file.write_text("# Overdue state\n", encoding="utf-8")
+    registry["items"].append({
+        "knowledge_id": "owner.research.state",
+        "title": "Overdue state",
+        "status": "active",
+        "scope": {"kind": "topic", "id": "owner.scope"},
+        "content_kind": "state",
+        "applicability": {"domains": ["persona"]},
+        "body_ref": {
+            "source_id": "owner.notes",
+            "ref": overdue_file.name,
+            "sha256": "sha256:" + hashlib.sha256(overdue_file.read_bytes()).hexdigest(),
+        },
+        "reviewed_at": "2026-10-01T00:00:00Z",
+        "next_review_at": "2026-11-01T00:00:00Z",
+    })
+    reg_path.write_text(json.dumps(registry), encoding="utf-8")
+
+    # Simulate wikilink body update on owner.research.design alongside Obsidian frontmatter.
+    new_body = "# Current principle\nUpdated [[new-target]].\n"
+    note.write_text("---\nrole: principle\n---\n\n" + new_body, encoding="utf-8")
+    new_canonical_sha = "sha256:" + hashlib.sha256(new_body.encode("utf-8")).hexdigest()
+
+    listing = list_knowledge_sources(store.paths)
+    assert listing["knowledge_sources"]["items"] == []
+    assert listing["knowledge_sources"]["quality_debt"] == [
+        "knowledge_review_overdue:owner.research.state",
+        "knowledge_source_drifted:owner.research.design",
+    ]
+
+    # Wrong CAS digest is rejected.
+    with pytest.raises(ValueError, match="expected_sha256 mismatch"):
+        accept_source_revision(
+            "owner.research.design",
+            store.paths,
+            expected_sha256="sha256:" + "0" * 64,
+            reviewer="owner",
+            review_ref="/tmp/ledger.json",
+        )
+
+    assert cli_main([
+        "--json", "knowledge", "review-source",
+        "--knowledge-id", "owner.research.design",
+        "--expected-sha256", new_canonical_sha,
+        "--reviewer", "owner",
+        "--review-ref", "/tmp/ledger.json",
+        "--reviewed-at", "2026-11-30T11:30:00+08:00",
+        "--reason", "wikilink update",
+    ]) == 0
+    review_out = json.loads(capsys.readouterr().out)
+    assert review_out["status"] == "source_reviewed"
+    assert review_out["after_sha256"] == new_canonical_sha
+    assert review_out["next_review_at"] == "2099-01-01T00:00:00Z"
+    assert Path(review_out["receipt_path"]).is_file()
+
+    assert cli_main(["--json", "knowledge", "sources"]) == 0
+    sources_out = json.loads(capsys.readouterr().out)
+    assert [i["knowledge_id"] for i in sources_out["knowledge_sources"]["items"]] == ["owner.research.design"]
+    assert sources_out["knowledge_sources"]["quality_debt"] == ["knowledge_review_overdue:owner.research.state"]
