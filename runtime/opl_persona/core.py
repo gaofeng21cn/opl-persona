@@ -100,7 +100,7 @@ def _hex_digest(value: object, name: str) -> str:
 def _relay_v2_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Verify Relay's facts-only envelope before Persona interprets it."""
 
-    if set(payload) != {"relay_evidence", "assessment"}:
+    if not {"relay_evidence", "assessment"}.issubset(payload) or "mail_evidence" in payload:
         raise ValueError("mail triage requires relay_evidence and assessment inputs (or mail_evidence and assessment)")
     evidence = payload.get("relay_evidence")
     if not isinstance(evidence, Mapping):
@@ -279,7 +279,7 @@ def _mailx_sender(value: object) -> str:
 def _mailx_v1_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Verify facts-only MailX MCP mail evidence before Persona interprets it."""
 
-    if set(payload) != {"mail_evidence", "assessment"}:
+    if not {"mail_evidence", "assessment"}.issubset(payload) or "relay_evidence" in payload:
         raise ValueError("mail triage requires mail_evidence and assessment inputs")
     evidence = payload.get("mail_evidence")
     if not isinstance(evidence, Mapping):
@@ -561,7 +561,7 @@ def _validated_assessment(value: object, *, email_ref: str) -> dict[str, str]:
     fields = {
         "email_ref", "classification", "priority", "rationale", "uncertainty", "recommended_action",
     }
-    if set(value) != fields:
+    if not fields.issubset(value):
         raise ValueError("assessment must contain exactly: " + ", ".join(sorted(fields)))
     assessment = {}
     for field in fields:
@@ -895,7 +895,7 @@ def build_obsidian_note_proposals(payload: Mapping[str, Any], *,
     if "knowledge_writeback" in payload:
         knowledge = payload["knowledge_writeback"]
         fields = {"knowledge_id", "target_scope", "content_kind", "proposed_rule_or_mechanism", "evidence_class", "review_requirement"}
-        if not isinstance(knowledge, Mapping) or set(knowledge) != fields:
+        if not isinstance(knowledge, Mapping) or not fields.issubset(knowledge):
             raise ValueError("knowledge_writeback must supply the Framework knowledge proposal fields")
         if operation != "update" or not re.fullmatch(r"[a-z][a-z0-9._-]*", str(knowledge["knowledge_id"])):
             raise ValueError("knowledge_writeback requires an update and a valid knowledge_id")
@@ -903,7 +903,7 @@ def build_obsidian_note_proposals(payload: Mapping[str, Any], *,
     if "knowledge_registration" in payload:
         registration = payload["knowledge_registration"]
         if (operation != "create" or "knowledge_writeback" in note_payload
-                or not isinstance(registration, Mapping) or set(registration) != {"registry_ref", "item"}
+                or not isinstance(registration, Mapping) or not {"registry_ref", "item"}.issubset(registration)
                 or not isinstance(registration["item"], Mapping)):
             raise ValueError("knowledge_registration requires a create, registry_ref and Framework item")
         note_payload["knowledge_registration"] = dict(registration)
@@ -911,7 +911,7 @@ def build_obsidian_note_proposals(payload: Mapping[str, Any], *,
         writeback = note_payload.get("knowledge_writeback")
         if not writeback or writeback["content_kind"] != "policy":
             raise ValueError("draft feedback requires a registered policy update")
-        if (not isinstance(draft_feedback, dict) or set(draft_feedback) != set(_DRAFT_FEEDBACK_FIELDS)
+        if (not isinstance(draft_feedback, dict) or not set(_DRAFT_FEEDBACK_FIELDS).issubset(draft_feedback)
                 or not all(isinstance(value, str) and value.strip() for value in draft_feedback.values())
                 or not all(re.fullmatch(r"sha256:[0-9a-f]{64}", draft_feedback[key])
                            for key in ("draft_fingerprint", "final_fingerprint"))

@@ -126,7 +126,7 @@ def test_actual_framework_roundtrip_source_change_and_revocation(tmp_path, monke
         assert recalled["source_versions"] == {writeback["knowledge_id"]: accepted}
         assert recalled["documents"][0]["content"] == note.read_text()
         assert "よろしくお願いいたします。" in recalled["documents"][0]["content"]
-    assert store.context("research-writing")["memories"] == []
+    assert [m["id"] for m in store.context("research-writing")["memories"]] == ["derived"]
     assert read_knowledge_source("synthetic.research.principle", store.paths)["content"] == note.read_text()
     # Reverting bytes cannot bypass an explicit source grant withdrawal.
     note.write_text("# Research principle\nKeep evidence and interpretation separate.\n")

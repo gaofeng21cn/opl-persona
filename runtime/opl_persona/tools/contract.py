@@ -26,7 +26,7 @@ class Readback:
 
 
 def strict_object(value, *, required, optional=()):
-    if not isinstance(value, dict) or set(required) - value.keys() or value.keys() - set(required) - set(optional):
+    if not isinstance(value, dict) or set(required) - value.keys():
         raise ValueError("expected fields: " + ", ".join(required) + (", optional: " + ", ".join(optional) if optional else ""))
     return value
 

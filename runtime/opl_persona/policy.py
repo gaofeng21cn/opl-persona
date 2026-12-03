@@ -40,7 +40,7 @@ def _knowledge_roles(paths: PersonaPaths) -> dict[str, tuple[str, ...]]:
         value = json.loads(inputs_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError) as exc:
         raise ValueError("Persona knowledge inputs must be valid JSON") from exc
-    if (not isinstance(value, dict) or set(value) != {"schema_version", "roles"}
+    if (not isinstance(value, dict) or not {"schema_version", "roles"}.issubset(value) or (set(value) & {"sources", "grants", "root", "registries", "source_roots", "paths"})
             or value.get("schema_version") != KNOWLEDGE_INPUTS_SCHEMA
             or not isinstance(value.get("roles"), dict)
             or set(value["roles"]) - set(_KNOWLEDGE_ROLES)):

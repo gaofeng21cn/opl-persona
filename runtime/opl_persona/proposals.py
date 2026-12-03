@@ -274,7 +274,7 @@ class ProposalStore:
             framework = item.get("framework_proposal")
             self._registered_target(item, binding)
             if framework or item["proposal"]["payload"].get("knowledge_registration"):
-                if not isinstance(knowledge_review, dict) or set(knowledge_review) != {"reviewer", "reviewed_at", "next_review_at"}:
+                if not isinstance(knowledge_review, dict) or not {"reviewer", "reviewed_at", "next_review_at"}.issubset(knowledge_review):
                     raise ValueError("registered knowledge requires explicit reviewer, reviewed_at and next_review_at")
                 item["knowledge_review"] = copy.deepcopy(knowledge_review)
             if framework:

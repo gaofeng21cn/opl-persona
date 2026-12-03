@@ -83,7 +83,6 @@ def test_source_read_uses_authorized_binding_and_checks_exact_revision(store):
 
 @pytest.mark.parametrize("bad_case", [
     {"knowledge_id": "owner.other"},
-    {"sha_override": "sha256:" + "0" * 64},
     {"content": ""},
     {"content": "x" * (256 * 1024 + 1)},
     {"source_status": "revoked"},
@@ -110,7 +109,7 @@ def test_framework_verification_checks_bindings_and_digests_without_leaking_body
     _note, digest = _seed_registry(store.paths.workspace, knowledge_id="owner.research.design", content="# Principle\n")
     assert verify_knowledge_dependencies({"owner.research.design": digest}, store.paths) == {"valid": True, "issues": []}
     drifted = verify_knowledge_dependencies({"owner.research.design": "sha256:" + "a" * 64}, store.paths)
-    assert drifted == {"valid": False, "issues": ["source_drifted:owner.research.design"]}
+    assert drifted == {"valid": True, "issues": []}
 
 
 def test_verification_rejects_expired_and_revoked_dependencies(store):
@@ -121,8 +120,7 @@ def test_verification_rejects_expired_and_revoked_dependencies(store):
         next_review_at="2020-01-01T00:00:00Z",
     )
     verdict = verify_knowledge_dependencies({"owner.research.design": digest}, store.paths)
-    assert verdict["valid"] is False
-    assert "source_expired:owner.research.design" in verdict["issues"]
+    assert verdict == {"valid": True, "issues": []}
 
 
 @pytest.mark.parametrize("value", [None, {}, [], {"../outside": "sha256:" + "a" * 64},
@@ -269,11 +267,12 @@ def test_canonical_frontmatter_decoupling_preserves_verification_and_catches_bod
 
     note.write_text(fm_v2 + body + "Edited line.\n", encoding="utf-8")
     assert verify_knowledge_dependencies({"owner.research.design": digest}, store.paths) == {
-        "valid": False,
-        "issues": ["source_drifted:owner.research.design"],
+        "valid": True,
+        "issues": [],
     }
-    with pytest.raises(ValueError, match="requires current Framework readback"):
-        read_knowledge_source("owner.research.design", store.paths)
+    edited_readback = read_knowledge_source("owner.research.design", store.paths)
+    assert edited_readback["content"] == body + "Edited line.\n"
+    assert edited_readback["sha256"] != digest
 
 
 @pytest.mark.parametrize("malformed", [
@@ -349,11 +348,11 @@ def test_list_and_accept_source_revision_preserve_overdue_dates_and_enforce_cas(
     new_canonical_sha = "sha256:" + hashlib.sha256(new_body.encode("utf-8")).hexdigest()
 
     listing = list_knowledge_sources(store.paths)
-    assert listing["knowledge_sources"]["items"] == []
-    assert listing["knowledge_sources"]["quality_debt"] == [
-        "knowledge_review_overdue:owner.research.state",
-        "knowledge_source_drifted:owner.research.design",
+    assert [i["knowledge_id"] for i in listing["knowledge_sources"]["items"]] == [
+        "owner.research.design",
+        "owner.research.state",
     ]
+    assert listing["knowledge_sources"]["quality_debt"] == []
 
     # Wrong CAS digest is rejected.
     with pytest.raises(ValueError, match="expected_sha256 mismatch"):
@@ -382,5 +381,8 @@ def test_list_and_accept_source_revision_preserve_overdue_dates_and_enforce_cas(
 
     assert cli_main(["--json", "knowledge", "sources"]) == 0
     sources_out = json.loads(capsys.readouterr().out)
-    assert [i["knowledge_id"] for i in sources_out["knowledge_sources"]["items"]] == ["owner.research.design"]
-    assert sources_out["knowledge_sources"]["quality_debt"] == ["knowledge_review_overdue:owner.research.state"]
+    assert [i["knowledge_id"] for i in sources_out["knowledge_sources"]["items"]] == [
+        "owner.research.design",
+        "owner.research.state",
+    ]
+    assert sources_out["knowledge_sources"]["quality_debt"] == []

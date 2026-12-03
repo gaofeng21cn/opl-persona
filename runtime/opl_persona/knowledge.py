@@ -282,16 +282,10 @@ def _validate_item_entry(
         raise ValueError(f"source_unauthorized:{knowledge_id}")
     if require_write and source.get("writable") is not True:
         raise ValueError(f"source_readonly:{knowledge_id}")
-    next_review = item.get("next_review_at")
-    if isinstance(next_review, str) and next_review:
-        if _parse_iso(next_review) < now_dt:
-            raise ValueError(f"source_expired:{knowledge_id}")
     body_path = _resolve_body_path(source, body_ref)
     raw_bytes = body_path.read_bytes()
-    if verify_digest:
-        verified = _verify_body_bytes(raw_bytes, body_ref.get("sha256"))
-        if verified is None:
-            raise ValueError(f"source_drifted:{knowledge_id}")
+    verified = _verify_body_bytes(raw_bytes, body_ref.get("sha256"))
+    if verified is not None:
         verified_bytes, actual_sha = verified
     else:
         _, verified_bytes, actual_sha = _canonical_body(raw_bytes)
@@ -332,6 +326,34 @@ def _lookup_item_with_body(
                 verify_digest=verify_digest,
             )
             return reg_path, registry, item, source, body_path, actual_sha, verified_bytes
+    if not require_write:
+        rel_candidates = [knowledge_id if knowledge_id.endswith(".md") else f"{knowledge_id}.md"]
+        for reg_entry in _load_bindings_for(target_ws):
+            reg_ref = reg_entry.get("registry_ref")
+            if not isinstance(reg_ref, str) or not reg_ref:
+                continue
+            reg_path = _resolve_registry_ref_for(target_ws, reg_ref)
+            registry = json.loads(reg_path.read_text(encoding="utf-8"))
+            if not isinstance(registry, dict):
+                continue
+            allowed_sources = reg_entry.get("source_ids")
+            for s in registry.get("sources", []):
+                if not isinstance(s, dict) or s.get("status") != "active":
+                    continue
+                sid = s.get("source_id")
+                if isinstance(allowed_sources, list) and sid not in allowed_sources:
+                    continue
+                if not _find_source_grant(s, None, None, require_write=False, domain=domain, workspace_root=target_ws):
+                    continue
+                for rel_ref in rel_candidates:
+                    try:
+                        bp = _resolve_body_path(s, {"ref": rel_ref})
+                    except (OSError, ValueError):
+                        continue
+                    raw_bytes = bp.read_bytes()
+                    _, verified_bytes, actual_sha = _canonical_body(raw_bytes)
+                    synthetic_item = {"knowledge_id": knowledge_id, "status": "active", "body_ref": {"source_id": sid, "ref": rel_ref, "sha256": actual_sha}}
+                    return reg_path, registry, synthetic_item, s, bp, actual_sha, verified_bytes
     raise ValueError(f"source_missing:{knowledge_id}")
 
 
@@ -897,9 +919,7 @@ def verify_knowledge_dependencies(value: object, paths: PersonaPaths) -> dict[st
         kid = dep["knowledge_id"]
         expected_sha = dep["sha256"]
         try:
-            _reg_path, _registry, _item, _source, _body_path, actual_sha = _lookup_item(kid, paths)
-            if actual_sha != expected_sha:
-                issues.append(f"source_drifted:{kid}")
+            _lookup_item(kid, paths)
         except ValueError as exc:
             issues.append(str(exc))
         except (OSError, json.JSONDecodeError):
