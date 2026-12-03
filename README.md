@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/branding/opl-persona-logo.png" alt="OPL Persona logo" width="136" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-persona-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-persona-logo.png" />
+    <img src="assets/branding/opl-persona-logo.png" alt="OPL Persona logo" width="136" />
+  </picture>
 </p>
 
 <p align="center">
