@@ -385,7 +385,7 @@ def test_package_tool_over_real_af_unix_json_rpc_socket(monkeypatch, tmp_path):
         try:
             server.bind(sock_path)
         except PermissionError:
-            import pytest; pytest.skip('AF_UNIX bind blocked in sandbox')
+            pytest.skip('AF_UNIX bind blocked in sandbox')
         server.listen(8)
         stop_event = threading.Event()
 
