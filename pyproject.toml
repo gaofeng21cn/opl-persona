@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+enhanced = ["python-frontmatter>=1.1", "filelock>=3.13", "PyYAML>=6.0"]
+
 [project.scripts]
 opl-persona = "opl_persona.cli:main"
 

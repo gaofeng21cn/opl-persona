@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from .bindings import (
     DEFAULT_OBSIDIAN_BINDING_ID,
@@ -14,7 +15,26 @@ from .paths import PersonaPaths
 _CAPABILITY_IDS = {"knowledge.obsidian.v1", "knowledge.documents.v1"}
 
 
-def _title(path: Path, body: str) -> str:
+def _parse_markdown_note(raw: str) -> tuple[dict[str, Any], str]:
+    """Parse Markdown frontmatter via opl_client / python-frontmatter / stdlib fallback."""
+    try:
+        from opl_client.helpers import parse_frontmatter as _sdk_parse_frontmatter
+        return _sdk_parse_frontmatter(raw)
+    except ModuleNotFoundError:
+        pass
+    try:
+        import frontmatter  # type: ignore[import-not-found]
+        post = frontmatter.loads(raw)
+        return (dict(post.metadata) if isinstance(post.metadata, dict) else {}), str(post.content)
+    except ModuleNotFoundError:
+        return {}, raw
+
+
+def _title(path: Path, raw_text: str) -> str:
+    metadata, body = _parse_markdown_note(raw_text)
+    fm_title = metadata.get("title")
+    if isinstance(fm_title, str) and fm_title.strip():
+        return fm_title.strip()
     for line in body.splitlines():
         if line.startswith("# "):
             return line[2:].strip()

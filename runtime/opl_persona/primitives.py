@@ -1,13 +1,45 @@
-"""Domain-independent validation and durable JSON storage."""
+"""Domain-independent validation, file locking, and durable JSON storage."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
-import tempfile
 from pathlib import Path
-from typing import Any
+import tempfile
+from typing import Any, Iterator
+
+try:
+    from opl_client.helpers import exclusive_file_lock as _sdk_file_lock
+except ModuleNotFoundError:
+    _sdk_file_lock = None
+
+
+@contextmanager
+def exclusive_lock(lock_path: Path, timeout_seconds: float = 10.0) -> Iterator[None]:
+    """Acquire an exclusive process lock via opl_client/filelock or POSIX fcntl floor."""
+    if _sdk_file_lock is not None:
+        with _sdk_file_lock(lock_path, timeout_seconds=timeout_seconds):
+            yield
+        return
+    try:
+        from filelock import FileLock  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        FileLock = None
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if FileLock is not None:
+        with FileLock(str(lock_path), timeout=timeout_seconds):
+            yield
+        return
+    import fcntl
+
+    with lock_path.open("a+b") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def text(value: object, name: str, limit: int = 4096) -> str:
