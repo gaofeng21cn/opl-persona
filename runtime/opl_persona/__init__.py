@@ -16,10 +16,9 @@ def _ensure_opl_client() -> None:
     candidates: list[Path] = []
     env_root = os.environ.get("OPL_PYTHON_SDK_ROOT", "").strip()
     if env_root:
-        candidates.append(Path(env_root))
+        candidates.extend([Path(env_root) / "src", Path(env_root)])
     here = Path(__file__).resolve()
     for parent in here.parents:
-        candidates.append(parent / ".worktrees/opl-v2/sdks/python-client/src")
         candidates.append(parent / "one-person-lab/sdks/python-client/src")
     for candidate in candidates:
         if (candidate / "opl_client/__init__.py").is_file() and str(candidate) not in sys.path:

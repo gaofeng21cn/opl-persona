@@ -20,13 +20,13 @@ def _parse_markdown_note(raw: str) -> tuple[dict[str, Any], str]:
     try:
         from opl_client.helpers import parse_frontmatter as _sdk_parse_frontmatter
         return _sdk_parse_frontmatter(raw)
-    except ModuleNotFoundError:
+    except (ModuleNotFoundError, Exception):
         pass
     try:
         import frontmatter  # type: ignore[import-not-found]
         post = frontmatter.loads(raw)
         return (dict(post.metadata) if isinstance(post.metadata, dict) else {}), str(post.content)
-    except ModuleNotFoundError:
+    except (ModuleNotFoundError, Exception):
         return {}, raw
 
 
@@ -61,13 +61,22 @@ def memo_proposals_from_file(
         raise ValueError("note must be inside the configured Obsidian vault")
     if note.name.startswith(".") or ".obsidian" in note.parts or note.suffix.casefold() != ".md":
         raise ValueError("only non-hidden Obsidian Markdown notes are supported")
-    body = note.read_text(encoding="utf-8")
+    raw_text = note.read_text(encoding="utf-8")
+    metadata, parsed_body = _parse_markdown_note(raw_text)
+    clean_body = parsed_body if parsed_body.strip() else raw_text
+    raw_tags = metadata.get("tags", [])
+    tags: list[str] = []
+    if isinstance(raw_tags, str) and raw_tags.strip():
+        tags = [raw_tags.strip()]
+    elif isinstance(raw_tags, list):
+        tags = [str(item).strip() for item in raw_tags if isinstance(item, (str, int, float)) and str(item).strip()]
     relative = note.relative_to(vault_root).as_posix()
     return build_memo_proposals(
         {
             "memo_id": f"obsidian://default/{relative}",
-            "title": _title(note, body),
-            "body": body,
+            "title": _title(note, raw_text),
+            "body": clean_body,
+            "tags": tags,
             "source_refs": [f"obsidian://default/{relative}"],
         }
     )

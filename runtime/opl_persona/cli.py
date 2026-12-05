@@ -157,7 +157,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "app-contribution":
-            code, response = handle_request(json.load(sys.stdin))
+            try:
+                raw_request = json.load(sys.stdin)
+            except json.JSONDecodeError as exc:
+                code, response = handle_request(None)
+                response["error"] = {"code": "invalid_request", "message": f"invalid JSON input: {exc}"}
+                sys.stdout.write(dump_json(response))
+                return code
+            code, response = handle_request(raw_request)
             sys.stdout.write(dump_json(response))
             return code
         paths = PersonaPaths.resolve()
