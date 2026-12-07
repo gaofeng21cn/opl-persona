@@ -26,6 +26,14 @@ relationship-aware mail response grounded in prior evidence, turning a new
 publication into a knowledge and website update, or developing a technical
 memo from the context already available to the PI.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-persona-overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-persona-overview.png" />
+    <img src="assets/branding/opl-persona-overview.png" alt="OPL Persona coordination overview" width="100%" />
+  </picture>
+</p>
+
 ## What Persona Does
 
 - Brings together evidence and context from mail, personal knowledge, and

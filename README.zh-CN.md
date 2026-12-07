@@ -21,6 +21,14 @@ OPL Persona 让邮件、个人知识、专业背景和公开工作之间保持�
 它处理的是会跨越多轮对话持续存在的工作：基于既有往来和关系证据起草邮件，把新发表的
 论文转化为知识库和网站更新，或利用 PI 已有的上下文形成一篇新的技术备忘录。
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-persona-overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-persona-overview.png" />
+    <img src="assets/branding/opl-persona-overview.png" alt="OPL Persona 协同总览" width="100%" />
+  </picture>
+</p>
+
 ## Persona 能做什么
 
 - 把邮件、个人知识和网站工作中的证据与上下文组织到一起，但不把原始数据复制成另一套
