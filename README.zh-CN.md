@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-persona-logo-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-persona-logo.png" />
-    <img src="assets/branding/opl-persona-logo.png" alt="OPL Persona 标志" width="136" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-persona-logo-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-persona-logo.webp" />
+    <img src="assets/branding/opl-persona-logo.webp" alt="OPL Persona 标志" width="136" decoding="async" />
   </picture>
 </p>
 
@@ -23,9 +23,9 @@ OPL Persona 让邮件、个人知识、专业背景和公开工作之间保持�
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-persona-overview-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-persona-overview.png" />
-    <img src="assets/branding/opl-persona-overview.png" alt="OPL Persona 协同总览" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-persona-overview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-persona-overview.webp" />
+    <img src="assets/branding/opl-persona-overview.webp" alt="OPL Persona 协同总览" width="100%" decoding="async" loading="lazy" />
   </picture>
 </p>
 
