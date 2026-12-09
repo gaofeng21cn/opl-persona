@@ -369,15 +369,21 @@ def _lookup_item(
     return reg_path, registry, item, source, body_path, actual_sha
 
 
-def _notify_daemon_writeback(paths: PersonaPaths, method: str, params: dict[str, Any]) -> None:
-    """Best-effort notification to active opld workspace if registered; never breaks standalone mode."""
+def _notify_daemon_writeback(
+    paths: PersonaPaths,
+    method: str,
+    params: dict[str, Any],
+    *,
+    source_info: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Best-effort notification to active opld workspace; aligns RPC parameters without breaking standalone mode."""
     client_connect = connect
     client_error = OplClientError
     if client_connect is None:
         try:
             from opl_client import OplClientError as _SdkError, connect as _sdk_connect
         except ModuleNotFoundError:
-            return
+            return None
         client_connect = _sdk_connect
         client_error = _SdkError
     elif client_error.__module__ == __name__:
@@ -398,10 +404,36 @@ def _notify_daemon_writeback(paths: PersonaPaths, method: str, params: dict[str,
                 ),
                 None,
             )
-            if match and isinstance(match.get("workspace_id"), str):
-                client.call(method, {"workspace_id": match["workspace_id"], **params})
+            ws_id: str | None = match.get("workspace_id") if isinstance(match, dict) and isinstance(match.get("workspace_id"), str) else None
+            if ws_id is None and paths.workspace.is_dir():
+                created = client.call(
+                    "workspace.init",
+                    {
+                        "root_path": ws_resolved,
+                        "name": f"Profile · {paths.workspace.name}",
+                        "domain_id": KNOWLEDGE_DOMAIN,
+                    },
+                )
+                if isinstance(created, dict) and isinstance(created.get("workspace_id"), str):
+                    ws_id = created["workspace_id"]
+            if not ws_id:
+                return None
+            if isinstance(source_info, dict) and source_info.get("source_id") and source_info.get("root_path"):
+                sid = str(source_info["source_id"])
+                client.call(
+                    "workspace.sources.bind",
+                    {
+                        "workspace_id": ws_id,
+                        "source_id": sid,
+                        "root_path": str(source_info["root_path"]),
+                        "scope": str(source_info.get("scope") or "personal_profile"),
+                        "adapter_kind": "obsidian_vault" if "obsidian" in sid.lower() else "local_dir",
+                    },
+                )
+            res = client.call(method, {"workspace_id": ws_id, **params})
+            return res if isinstance(res, dict) else {}
     except (OSError, ValueError, client_error):
-        return
+        return None
 
 
 def resolve_knowledge_target(target: Path, paths: PersonaPaths) -> dict[str, Any]:
@@ -463,13 +495,19 @@ def propose_knowledge_writeback(
 ) -> dict[str, Any]:
     if not source_refs or not replacement:
         raise ValueError("knowledge writeback requires source_refs and a non-empty replacement")
-    reg_path, _registry, item, _source, body_path, current_sha = _lookup_item(
+    reg_path, _registry, item, source, body_path, current_sha = _lookup_item(
         knowledge_id, paths, require_write=True
     )
+    body_ref = item.get("body_ref") if isinstance(item.get("body_ref"), dict) else {}
+    source_id = str(body_ref.get("source_id") or source.get("source_id") or "")
+    source_root = str(source.get("root") or body_path.parent)
+    target_rel = str(body_ref.get("ref") or body_path.name)
     proposal_id = f"kwb-{uuid4().hex[:12]}"
-    proposal_record = {
+    proposal_record: dict[str, Any] = {
         "proposal_id": proposal_id,
         "knowledge_id": knowledge_id,
+        "source_id": source_id,
+        "target_path": target_rel,
         "registry_path": str(reg_path),
         "body_path": str(body_path),
         "expected_sha256": current_sha,
@@ -484,12 +522,26 @@ def propose_knowledge_writeback(
         "status": "proposed",
         "review": None,
     }
-    _atomic_write_json(_proposals_dir(paths) / f"{proposal_id}.json", proposal_record)
-    _notify_daemon_writeback(
-        paths,
-        "workspace.writeback.propose",
-        {"knowledge_id": knowledge_id, "proposal_id": proposal_id},
-    )
+    proposal_file = _proposals_dir(paths) / f"{proposal_id}.json"
+    _atomic_write_json(proposal_file, proposal_record)
+    if source_id and target_rel:
+        daemon_res = _notify_daemon_writeback(
+            paths,
+            "workspace.writeback.propose",
+            {
+                "source_id": source_id,
+                "target_path": target_rel,
+                "content": proposal_record["replacement_utf8"],
+            },
+            source_info={
+                "source_id": source_id,
+                "root_path": source_root,
+                "scope": "personal_profile",
+            },
+        )
+        if isinstance(daemon_res, dict) and isinstance(daemon_res.get("proposal_id"), str):
+            proposal_record["daemon_proposal_id"] = daemon_res["proposal_id"]
+            _atomic_write_json(proposal_file, proposal_record)
     return {
         "proposal_id": proposal_id,
         "knowledge_id": knowledge_id,
@@ -535,7 +587,7 @@ def apply_knowledge_writeback(paths: PersonaPaths, proposal_id: str) -> dict[str
     if record.get("status") != "accepted" or not isinstance(review, dict):
         raise ValueError("knowledge writeback must be accepted before apply")
     knowledge_id = record["knowledge_id"]
-    reg_path, registry, item, _source, body_path, current_sha = _lookup_item(
+    reg_path, registry, item, source, body_path, current_sha = _lookup_item(
         knowledge_id, paths, require_write=True
     )
     if current_sha != record["expected_sha256"]:
@@ -553,13 +605,33 @@ def apply_knowledge_writeback(paths: PersonaPaths, proposal_id: str) -> dict[str
     item["reviewed_at"] = review["reviewed_at"]
     item["next_review_at"] = review["next_review_at"]
     _atomic_write_json(reg_path, registry)
+    body_ref = item.get("body_ref") if isinstance(item.get("body_ref"), dict) else {}
+    source_id = str(record.get("source_id") or body_ref.get("source_id") or source.get("source_id") or "")
+    source_root = str(source.get("root") or body_path.parent)
+    target_rel = str(record.get("target_path") or body_ref.get("ref") or body_path.name)
+    commit_params: dict[str, Any] = {
+        "source_id": source_id,
+        "target_path": target_rel,
+        "content": written_bytes.decode("utf-8"),
+    }
+    daemon_pid = record.get("daemon_proposal_id")
+    if isinstance(daemon_pid, str) and daemon_pid:
+        commit_params["proposal_id"] = daemon_pid
+    if source_id and target_rel:
+        commit_res = _notify_daemon_writeback(
+            paths,
+            "workspace.writeback.commit",
+            commit_params,
+            source_info={
+                "source_id": source_id,
+                "root_path": source_root,
+                "scope": "personal_profile",
+            },
+        )
+        if isinstance(commit_res, dict) and isinstance(commit_res.get("proposal_id"), str):
+            record["daemon_proposal_id"] = commit_res["proposal_id"]
     record["status"] = "applied"
     _atomic_write_json(proposal_path, record)
-    _notify_daemon_writeback(
-        paths,
-        "workspace.writeback.commit",
-        {"knowledge_id": knowledge_id, "proposal_id": proposal_id, "sha256": new_sha},
-    )
     return {
         "status": "applied",
         "proposal_id": proposal_id,

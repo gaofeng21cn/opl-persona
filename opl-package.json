@@ -61,6 +61,35 @@
         }
       }
     ],
+    "connections": [
+      {
+        "provider_type": "mailx.mcp",
+        "capabilities": [
+          "mailbox.status",
+          "mailbox.search",
+          "mailbox.read",
+          "draft.create"
+        ],
+        "optional": true,
+        "reason": {
+          "zh-CN": "通过已授权的 MailX MCP 桥接执行收件分诊并保存待确认草稿",
+          "en-US": "Triage authorized MailX threads and stage drafts for owner confirmation"
+        }
+      },
+      {
+        "provider_type": "obsidian.vault",
+        "capabilities": [
+          "vault.status",
+          "note.read",
+          "note.propose"
+        ],
+        "optional": true,
+        "reason": {
+          "zh-CN": "读取已绑定的 Obsidian 知识条目并生成可审阅笔记提案",
+          "en-US": "Read bound Obsidian knowledge items and propose reviewable note updates"
+        }
+      }
+    ],
     "network": "outbound_api",
     "execution_mode": "local_subprocess"
   },
@@ -76,6 +105,92 @@
         "id": "opl-persona",
         "path": "./skills/opl-persona",
         "exposure": "opt_in"
+      }
+    ],
+    "connection_providers": [
+      {
+        "provider_type": "mailx.mcp",
+        "entrypoint": {
+          "kind": "cli",
+          "argv": [
+            "./bin/opl-persona",
+            "--json",
+            "connect-provider"
+          ],
+          "transport": "stdin_json_stdout_json"
+        },
+        "capabilities": [
+          {
+            "id": "mailbox.status",
+            "title": {
+              "zh-CN": "检查 MailX MCP 桥接状态",
+              "en-US": "Check MailX MCP bridge status"
+            },
+            "risk": "read"
+          },
+          {
+            "id": "mailbox.search",
+            "title": {
+              "zh-CN": "搜索邮件线索",
+              "en-US": "Search mail threads"
+            },
+            "risk": "read"
+          },
+          {
+            "id": "mailbox.read",
+            "title": {
+              "zh-CN": "读取单封邮件",
+              "en-US": "Read mail message"
+            },
+            "risk": "read"
+          },
+          {
+            "id": "draft.create",
+            "title": {
+              "zh-CN": "保存待确认邮件草稿",
+              "en-US": "Create unsendable mail draft"
+            },
+            "risk": "local_write"
+          }
+        ]
+      },
+      {
+        "provider_type": "obsidian.vault",
+        "entrypoint": {
+          "kind": "cli",
+          "argv": [
+            "./bin/opl-persona",
+            "--json",
+            "connect-provider"
+          ],
+          "transport": "stdin_json_stdout_json"
+        },
+        "capabilities": [
+          {
+            "id": "vault.status",
+            "title": {
+              "zh-CN": "检查 Obsidian 绑定与知识源状态",
+              "en-US": "Check Obsidian binding and knowledge status"
+            },
+            "risk": "read"
+          },
+          {
+            "id": "note.read",
+            "title": {
+              "zh-CN": "读取已授权笔记正文",
+              "en-US": "Read authorized note content"
+            },
+            "risk": "read"
+          },
+          {
+            "id": "note.propose",
+            "title": {
+              "zh-CN": "生成可审阅笔记修订提案",
+              "en-US": "Propose reviewable note change"
+            },
+            "risk": "local_write"
+          }
+        ]
       }
     ],
     "contribution_handler": {

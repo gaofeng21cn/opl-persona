@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .app_contributions import handle_request
+from .connect_provider import handle_connect_provider_invoke
 from .tool_registry import ToolRegistry
 from .core import (
     build_inbox_capture_proposals,
@@ -95,6 +96,10 @@ def build_parser() -> argparse.ArgumentParser:
         "app-contribution",
         help="Serve the Package-owned app contribution JSON ABI.",
     )
+    sub.add_parser(
+        "connect-provider",
+        help="Serve the Package-owned opl-connect-provider-invoke.v1 JSON ABI.",
+    )
     browser = sub.add_parser("browser", help="管理 Profile 中的独立浏览器会话")
     browser_actions = browser.add_subparsers(dest="browser_action", required=True)
     for action in ("open", "inspect", "close"):
@@ -167,6 +172,11 @@ def main(argv: list[str] | None = None) -> int:
             code, response = handle_request(raw_request)
             sys.stdout.write(dump_json(response))
             return code
+        if args.command == "connect-provider":
+            raw_request = json.load(sys.stdin)
+            response = handle_connect_provider_invoke(raw_request)
+            sys.stdout.write(dump_json(response))
+            return 0
         paths = PersonaPaths.resolve()
         action = args.kind if args.command == "proposal" else getattr(args, "workspace_action", None)
         route = WORKSPACE_COMMANDS.get(args.command, {}).get(action)
