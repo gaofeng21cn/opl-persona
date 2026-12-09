@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-persona-logo-dark.webp" />
     <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-persona-logo.webp" />
-    <img src="assets/branding/opl-persona-logo.webp" alt="OPL Persona logo" width="136" decoding="async" />
+    <img src="assets/branding/opl-persona-logo.webp" alt="OPL Persona logo" width="132" decoding="async" />
   </picture>
 </p>
 
