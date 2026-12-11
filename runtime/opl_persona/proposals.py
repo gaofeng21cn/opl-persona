@@ -323,6 +323,11 @@ class ProposalStore:
                 raise ValueError("proposal already applied; inspect its persisted receipt")
             framework = item.get("framework_proposal")
             self._registered_target(item, binding)
+            registration = item["proposal"]["payload"].get("knowledge_registration")
+            if not framework and registration:
+                knowledge_review = item.get("knowledge_review")
+                if not isinstance(knowledge_review, dict) or not {"reviewer", "reviewed_at", "next_review_at"}.issubset(knowledge_review):
+                    raise ValueError("registered knowledge requires explicit reviewer, reviewed_at and next_review_at")
             if framework:
                 receipt = apply_knowledge_writeback(self.paths, framework["proposal_id"])
             else:
@@ -333,7 +338,6 @@ class ProposalStore:
                     receipt = apply_approved_obsidian_note(item["proposal"], external_approval, binding=binding, paths=self.paths)
                     item["body_receipt"] = receipt
                     atomic_json(self.path, state)
-                registration = item["proposal"]["payload"].get("knowledge_registration")
                 if registration:
                     receipt = receipt | {"knowledge_registration": register_knowledge_source(self.paths, registration,
                         expected_sha256=receipt["readback"]["digest"], approval_ref=external_approval["approval_ref"],

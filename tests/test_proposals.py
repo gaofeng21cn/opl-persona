@@ -445,3 +445,34 @@ def test_new_knowledge_registers_after_unique_body_write_and_recovers(store, tmp
     applied = store.apply_obsidian(**identity, external_approval_ref="approval://new")
     assert applied["receipt"]["knowledge_registration"]["status"] == "registered"
     assert len(calls) == 2
+
+
+def test_inline_external_approval_missing_knowledge_review_fails_closed_before_writing(store, tmp_path):
+    registration = {"registry_ref": "/private/registry.json", "item": {"knowledge_id": "owner.new-note"}}
+    item = propose(store, note_input() | {"frontmatter": {}, "tags": [], "knowledge_registration": registration})
+    vault = tmp_path / "vault"
+    bound = binding(store, vault)
+    store.review(**review_input(item), decision="approved")
+    inline_approval = {
+        "schema_version": "opl-persona-approval.v1",
+        "status": "approved",
+        "required": True,
+        "external_write_allowed": True,
+        "approval_ref": "approval://inline/external",
+        "proposal_id": item["id"],
+        "proposal_digest": item["proposal_digest"],
+        "binding_id": "knowledge",
+        "provider_id": bound.provider_id,
+        "capability_id": bound.capability_id,
+        "resource_ref": bound.resource_ref,
+        "scope": "notes.write",
+    }
+    with pytest.raises(ValueError, match="explicit reviewer"):
+        store.apply_obsidian(
+            proposal_id=item["id"],
+            expected_digest=item["proposal_digest"],
+            binding_id="knowledge",
+            external_approval=inline_approval,
+        )
+    assert not (vault / "Research/new-note.md").exists()
+    assert store.inspect(item["id"]).get("body_receipt") is None
