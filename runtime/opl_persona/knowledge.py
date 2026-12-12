@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -481,6 +483,19 @@ def _proposals_dir(paths: PersonaPaths) -> Path:
     return paths.workspace / "shared/memory/.knowledge-proposals"
 
 
+@contextmanager
+def _knowledge_state_lock(workspace_root: Path):
+    lock_dir = workspace_root / "shared/memory"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / ".knowledge-state.lock"
+    with lock_path.open("a+b") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def propose_knowledge_writeback(
     knowledge_id: str,
     paths: PersonaPaths,
@@ -495,35 +510,36 @@ def propose_knowledge_writeback(
 ) -> dict[str, Any]:
     if not source_refs or not replacement:
         raise ValueError("knowledge writeback requires source_refs and a non-empty replacement")
-    reg_path, _registry, item, source, body_path, current_sha = _lookup_item(
-        knowledge_id, paths, require_write=True
-    )
-    body_ref = item.get("body_ref") if isinstance(item.get("body_ref"), dict) else {}
-    source_id = str(body_ref.get("source_id") or source.get("source_id") or "")
-    source_root = str(source.get("root") or body_path.parent)
-    target_rel = str(body_ref.get("ref") or body_path.name)
-    proposal_id = f"kwb-{uuid4().hex[:12]}"
-    proposal_record: dict[str, Any] = {
-        "proposal_id": proposal_id,
-        "knowledge_id": knowledge_id,
-        "source_id": source_id,
-        "target_path": target_rel,
-        "registry_path": str(reg_path),
-        "body_path": str(body_path),
-        "expected_sha256": current_sha,
-        "replacement_utf8": replacement.decode("utf-8"),
-        "replacement_sha256": _sha256_bytes(replacement),
-        "source_refs": source_refs,
-        "target_scope": target_scope or item.get("scope") or {"kind": "topic", "id": knowledge_id},
-        "content_kind": content_kind,
-        "proposed_rule_or_mechanism": proposed_rule_or_mechanism or f"Persona update for {knowledge_id}",
-        "evidence_class": evidence_class,
-        "review_requirement": review_requirement,
-        "status": "proposed",
-        "review": None,
-    }
-    proposal_file = _proposals_dir(paths) / f"{proposal_id}.json"
-    _atomic_write_json(proposal_file, proposal_record)
+    with _knowledge_state_lock(paths.workspace):
+        reg_path, _registry, item, source, body_path, current_sha = _lookup_item(
+            knowledge_id, paths, require_write=True
+        )
+        body_ref = item.get("body_ref") if isinstance(item.get("body_ref"), dict) else {}
+        source_id = str(body_ref.get("source_id") or source.get("source_id") or "")
+        source_root = str(source.get("root") or body_path.parent)
+        target_rel = str(body_ref.get("ref") or body_path.name)
+        proposal_id = f"kwb-{uuid4().hex[:12]}"
+        proposal_record: dict[str, Any] = {
+            "proposal_id": proposal_id,
+            "knowledge_id": knowledge_id,
+            "source_id": source_id,
+            "target_path": target_rel,
+            "registry_path": str(reg_path),
+            "body_path": str(body_path),
+            "expected_sha256": current_sha,
+            "replacement_utf8": replacement.decode("utf-8"),
+            "replacement_sha256": _sha256_bytes(replacement),
+            "source_refs": source_refs,
+            "target_scope": target_scope or item.get("scope") or {"kind": "topic", "id": knowledge_id},
+            "content_kind": content_kind,
+            "proposed_rule_or_mechanism": proposed_rule_or_mechanism or f"Persona update for {knowledge_id}",
+            "evidence_class": evidence_class,
+            "review_requirement": review_requirement,
+            "status": "proposed",
+            "review": None,
+        }
+        proposal_file = _proposals_dir(paths) / f"{proposal_id}.json"
+        _atomic_write_json(proposal_file, proposal_record)
     if source_id and target_rel:
         daemon_res = _notify_daemon_writeback(
             paths,
@@ -540,8 +556,10 @@ def propose_knowledge_writeback(
             },
         )
         if isinstance(daemon_res, dict) and isinstance(daemon_res.get("proposal_id"), str):
-            proposal_record["daemon_proposal_id"] = daemon_res["proposal_id"]
-            _atomic_write_json(proposal_file, proposal_record)
+            with _knowledge_state_lock(paths.workspace):
+                latest = json.loads(proposal_file.read_text(encoding="utf-8"))
+                latest["daemon_proposal_id"] = daemon_res["proposal_id"]
+                _atomic_write_json(proposal_file, latest)
     return {
         "proposal_id": proposal_id,
         "knowledge_id": knowledge_id,
@@ -563,58 +581,67 @@ def review_knowledge_writeback(
     if decision not in {"accepted", "rejected"}:
         raise ValueError("unsupported knowledge review decision")
     proposal_path = _proposals_dir(paths) / f"{proposal_id}.json"
-    if not proposal_path.is_file():
-        raise ValueError(f"unknown knowledge proposal: {proposal_id}")
-    record = json.loads(proposal_path.read_text(encoding="utf-8"))
-    record["status"] = decision
-    record["review"] = {
-        "decision": decision,
-        "approval_ref": approval_ref,
-        "reviewer": reviewer,
-        "reviewed_at": reviewed_at,
-        "next_review_at": next_review_at,
-    }
-    _atomic_write_json(proposal_path, record)
+    with _knowledge_state_lock(paths.workspace):
+        if not proposal_path.is_file():
+            raise ValueError(f"unknown knowledge proposal: {proposal_id}")
+        record = json.loads(proposal_path.read_text(encoding="utf-8"))
+        current_status = record.get("status")
+        if current_status != "proposed":
+            raise ValueError(
+                f"knowledge proposal {proposal_id} cannot transition from {current_status!r} to {decision!r}; expected 'proposed'"
+            )
+        record["status"] = decision
+        record["review"] = {
+            "decision": decision,
+            "approval_ref": approval_ref,
+            "reviewer": reviewer,
+            "reviewed_at": reviewed_at,
+            "next_review_at": next_review_at,
+        }
+        _atomic_write_json(proposal_path, record)
     return {"proposal_id": proposal_id, **record["review"]}
 
 
 def apply_knowledge_writeback(paths: PersonaPaths, proposal_id: str) -> dict[str, Any]:
     proposal_path = _proposals_dir(paths) / f"{proposal_id}.json"
-    if not proposal_path.is_file():
-        raise ValueError(f"unknown knowledge proposal: {proposal_id}")
-    record = json.loads(proposal_path.read_text(encoding="utf-8"))
-    review = record.get("review")
-    if record.get("status") != "accepted" or not isinstance(review, dict):
-        raise ValueError("knowledge writeback must be accepted before apply")
-    knowledge_id = record["knowledge_id"]
-    reg_path, registry, item, source, body_path, current_sha = _lookup_item(
-        knowledge_id, paths, require_write=True
-    )
-    if current_sha != record["expected_sha256"]:
-        raise ValueError("knowledge source changed before writeback apply")
-    existing_prefix = b""
-    if body_path.is_file():
-        existing_prefix, _ = strip_markdown_frontmatter(body_path.read_bytes())
-    replacement_bytes = record["replacement_utf8"].encode("utf-8")
-    rep_prefix, rep_body = strip_markdown_frontmatter(replacement_bytes)
-    canonical_bytes = rep_body if rep_prefix else replacement_bytes
-    written_bytes = (existing_prefix + replacement_bytes) if (not rep_prefix and existing_prefix) else replacement_bytes
-    new_sha = _sha256_bytes(canonical_bytes)
-    _atomic_write_bytes(body_path, written_bytes)
-    item["body_ref"]["sha256"] = new_sha
-    item["reviewed_at"] = review["reviewed_at"]
-    item["next_review_at"] = review["next_review_at"]
-    _atomic_write_json(reg_path, registry)
-    body_ref = item.get("body_ref") if isinstance(item.get("body_ref"), dict) else {}
-    source_id = str(record.get("source_id") or body_ref.get("source_id") or source.get("source_id") or "")
-    source_root = str(source.get("root") or body_path.parent)
-    target_rel = str(record.get("target_path") or body_ref.get("ref") or body_path.name)
+    with _knowledge_state_lock(paths.workspace):
+        if not proposal_path.is_file():
+            raise ValueError(f"unknown knowledge proposal: {proposal_id}")
+        record = json.loads(proposal_path.read_text(encoding="utf-8"))
+        review = record.get("review")
+        if record.get("status") != "accepted" or not isinstance(review, dict):
+            raise ValueError("knowledge writeback must be accepted before apply")
+        knowledge_id = record["knowledge_id"]
+        reg_path, registry, item, source, body_path, current_sha = _lookup_item(
+            knowledge_id, paths, require_write=True
+        )
+        if current_sha != record["expected_sha256"]:
+            raise ValueError("knowledge source changed before writeback apply")
+        existing_prefix = b""
+        if body_path.is_file():
+            existing_prefix, _ = strip_markdown_frontmatter(body_path.read_bytes())
+        replacement_bytes = record["replacement_utf8"].encode("utf-8")
+        rep_prefix, rep_body = strip_markdown_frontmatter(replacement_bytes)
+        canonical_bytes = rep_body if rep_prefix else replacement_bytes
+        written_bytes = (existing_prefix + replacement_bytes) if (not rep_prefix and existing_prefix) else replacement_bytes
+        new_sha = _sha256_bytes(canonical_bytes)
+        _atomic_write_bytes(body_path, written_bytes)
+        item["body_ref"]["sha256"] = new_sha
+        item["reviewed_at"] = review["reviewed_at"]
+        item["next_review_at"] = review["next_review_at"]
+        _atomic_write_json(reg_path, registry)
+        record["status"] = "applied"
+        _atomic_write_json(proposal_path, record)
+        body_ref = item.get("body_ref") if isinstance(item.get("body_ref"), dict) else {}
+        source_id = str(record.get("source_id") or body_ref.get("source_id") or source.get("source_id") or "")
+        source_root = str(source.get("root") or body_path.parent)
+        target_rel = str(record.get("target_path") or body_ref.get("ref") or body_path.name)
+        daemon_pid = record.get("daemon_proposal_id")
     commit_params: dict[str, Any] = {
         "source_id": source_id,
         "target_path": target_rel,
         "content": written_bytes.decode("utf-8"),
     }
-    daemon_pid = record.get("daemon_proposal_id")
     if isinstance(daemon_pid, str) and daemon_pid:
         commit_params["proposal_id"] = daemon_pid
     if source_id and target_rel:
@@ -629,9 +656,10 @@ def apply_knowledge_writeback(paths: PersonaPaths, proposal_id: str) -> dict[str
             },
         )
         if isinstance(commit_res, dict) and isinstance(commit_res.get("proposal_id"), str):
-            record["daemon_proposal_id"] = commit_res["proposal_id"]
-    record["status"] = "applied"
-    _atomic_write_json(proposal_path, record)
+            with _knowledge_state_lock(paths.workspace):
+                latest = json.loads(proposal_path.read_text(encoding="utf-8"))
+                latest["daemon_proposal_id"] = commit_res["proposal_id"]
+                _atomic_write_json(proposal_path, latest)
     return {
         "status": "applied",
         "proposal_id": proposal_id,
@@ -649,27 +677,28 @@ def register_knowledge_source(
     review: dict[str, str],
     expected_body_path: Path,
 ) -> dict[str, Any]:
-    body_bytes = expected_body_path.read_bytes()
-    verified = _verify_body_bytes(body_bytes, expected_sha256)
-    if verified is None:
-        raise ValueError("registered body digest differs from expected_sha256")
-    actual_sha = verified[1]
-    reg_ref = registration.get("registry_ref")
-    if not isinstance(reg_ref, str) or not reg_ref:
-        raise ValueError("registration missing registry_ref")
-    reg_path = _resolve_registry_ref(paths, reg_ref)
-    registry = json.loads(reg_path.read_text(encoding="utf-8"))
-    item = dict(registration["item"])
-    item["body_ref"] = {**dict(item.get("body_ref", {})), "sha256": actual_sha}
-    item["reviewed_at"] = review["reviewed_at"]
-    item["next_review_at"] = review["next_review_at"]
-    item["status"] = "active"
-    item["approval_ref"] = approval_ref
-    items = [entry for entry in registry.get("items", []) if entry.get("knowledge_id") != item.get("knowledge_id")]
-    items.append(item)
-    registry["items"] = items
-    _atomic_write_json(reg_path, registry)
-    return {"status": "registered", "knowledge_id": item.get("knowledge_id"), "sha256": actual_sha}
+    with _knowledge_state_lock(paths.workspace):
+        body_bytes = expected_body_path.read_bytes()
+        verified = _verify_body_bytes(body_bytes, expected_sha256)
+        if verified is None:
+            raise ValueError("registered body digest differs from expected_sha256")
+        actual_sha = verified[1]
+        reg_ref = registration.get("registry_ref")
+        if not isinstance(reg_ref, str) or not reg_ref:
+            raise ValueError("registration missing registry_ref")
+        reg_path = _resolve_registry_ref(paths, reg_ref)
+        registry = json.loads(reg_path.read_text(encoding="utf-8"))
+        item = dict(registration["item"])
+        item["body_ref"] = {**dict(item.get("body_ref", {})), "sha256": actual_sha}
+        item["reviewed_at"] = review["reviewed_at"]
+        item["next_review_at"] = review["next_review_at"]
+        item["status"] = "active"
+        item["approval_ref"] = approval_ref
+        items = [entry for entry in registry.get("items", []) if entry.get("knowledge_id") != item.get("knowledge_id")]
+        items.append(item)
+        registry["items"] = items
+        _atomic_write_json(reg_path, registry)
+        return {"status": "registered", "knowledge_id": item.get("knowledge_id"), "sha256": actual_sha}
 
 
 def read_knowledge_source(knowledge_id: str, paths: PersonaPaths) -> dict[str, str]:
