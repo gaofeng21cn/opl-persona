@@ -105,6 +105,11 @@
         "id": "opl-persona",
         "path": "./skills/opl-persona",
         "exposure": "opt_in"
+      },
+      {
+        "id": "apple-mail",
+        "path": "./skills/apple-mail",
+        "exposure": "opt_in"
       }
     ],
     "connection_providers": [
