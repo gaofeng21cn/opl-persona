@@ -41,7 +41,8 @@ def test_package_identity_capabilities_and_version_are_aligned() -> None:
     assert package["permissions"]["workspace"]["access"] == "read_write"
     assert package["provides"]["cli_bin"] == [{"name": "opl-persona", "path": "bin/opl-persona"}]
     assert package["provides"]["skills"] == [
-        {"id": "opl-persona", "path": "./skills/opl-persona", "exposure": "opt_in"}
+        {"id": "opl-persona", "path": "./skills/opl-persona", "exposure": "opt_in"},
+        {"id": "apple-mail", "path": "./skills/apple-mail", "exposure": "opt_in"},
     ]
     assert package["distribution"] == {
         "oci": "ghcr.io/gaofeng21cn/one-person-lab-packages/opl-persona",
