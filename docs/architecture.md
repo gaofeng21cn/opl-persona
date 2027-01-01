@@ -271,9 +271,15 @@ current SHA-256 digest for update. Proposal generation does not apply notes.
 The separate owner adapter in `obsidian_apply.py` implements
 `apply_approved_obsidian_note`: it requires an exact proposal digest, a separate
 approved record with `external_write_allowed=true`, and a Resource Binding with
-`notes.write` scope. It rejects unsafe paths and symlinks, rechecks the target
-digest before atomic replacement, and compares the actual written bytes before
-returning `opl-persona-obsidian-apply-receipt.v1`. Public
+`notes.write` scope. It acquires a vault-level exclusive lock (`.opl-persona.lock`,
+always ordered after `workspace_lock` when invoked via `ProposalStore.apply_obsidian`),
+rejects unsafe paths and symlinks, rechecks the target digest before atomic
+replacement, and compares the actual written bytes before returning
+`opl-persona-obsidian-apply-receipt.v1`. `ProposalStore.apply_obsidian` is the
+canonical single-use apply path; direct or cross-workspace callers sharing a
+vault can pass optional `consumed_ledger_path` to persist consumed
+`(approval_ref, proposal_digest)` records and prevent replays after external
+note reverts. Public
 `knowledge.obsidian.v1#note.authorize` takes proposal identity/digest, binding id,
 a distinct approval ref, and `confirmation=confirmed`. It persists an independent
 scope-bound approval without writing a note. `#note.apply` requires the same

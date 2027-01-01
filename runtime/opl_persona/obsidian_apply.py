@@ -6,6 +6,8 @@ scoped owner adapter that may write after a separate, exact approval record.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
 import re
@@ -18,11 +20,14 @@ from .approvals import proposal_digest
 from .bindings import ResourceBinding, binding_file_root
 from .core import OBSIDIAN_NOTE_CONTRACT, build_obsidian_note_proposals
 from .paths import PersonaPaths
-from .knowledge import resolve_knowledge_target
+from .knowledge import _atomic_write_json, resolve_knowledge_target
+from .workspace import path_lock
 
 
 RECEIPT_SCHEMA_VERSION = "opl-persona-obsidian-apply-receipt.v1"
+CONSUMED_LEDGER_SCHEMA_VERSION = "opl-persona-consumed-approvals.v1"
 _CAPABILITY_IDS = {"knowledge.obsidian.v1", "knowledge.documents.v1"}
+_VAULT_LOCK_FILENAME = ".opl-persona.lock"
 
 
 def _required_text(value: object, name: str) -> str:
@@ -178,8 +183,26 @@ def _resolve_target(root: Path, target_path: str) -> Path:
     return resolved
 
 
-def _atomic_write(path: Path, content: bytes, *, mode: int, expected_digest: str) -> None:
+def _consumed_approval_key(approval_ref: str, prop_digest: str) -> str:
+    encoded = json.dumps([approval_ref, prop_digest], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _load_consumed_ledger(ledger_path: Path) -> dict[str, Any]:
+    if not ledger_path.is_file():
+        return {"schema_version": CONSUMED_LEDGER_SCHEMA_VERSION, "consumed": {}}
+    payload = json.loads(ledger_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("consumed"), dict):
+        raise ValueError("invalid consumed approval ledger")
+    return payload
+
+
+def _atomic_write(path: Path, content: bytes, *, mode: int, expected_digest: str, _locked: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not _locked:
+        with path_lock(path.parent / _VAULT_LOCK_FILENAME):
+            _atomic_write(path, content, mode=mode, expected_digest=expected_digest, _locked=True)
+        return
     fd, temporary = tempfile.mkstemp(prefix=".persona-note.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -217,41 +240,69 @@ def apply_approved_obsidian_note(
     *,
     binding: ResourceBinding,
     paths: PersonaPaths | None = None,
+    consumed_ledger_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Apply one approved note and return an authority readback receipt."""
+    """Apply one approved note and return an authority readback receipt.
+
+    ``ProposalStore.apply_obsidian`` is the canonical single-use entry point
+    (persisting ``status="applied"`` in ``proposals.json``). Direct or
+    cross-workspace callers sharing a vault should pass ``consumed_ledger_path``
+    to persist consumed ``(approval_ref, proposal_digest)`` records and block
+    replays after external note reverts.
+
+    Lock ordering invariant: callers holding ``workspace_lock`` must acquire it
+    before entering this function's vault-level ``path_lock``.
+    """
 
     payload = _proposal_identity(proposal)
     _require_approval(proposal, approval)
+    prop_digest = proposal_digest(proposal)
     root = _binding_vault(binding)
     target = _resolve_target(root, _safe_target_path(payload["target_path"]))
-    if resolve_knowledge_target(target, paths or PersonaPaths.resolve())["registered"]:
-        raise ValueError("registered knowledge must use Framework knowledge writeback")
     operation = _required_text(proposal.get("operation"), "operation")
     expected_digest = _required_text(payload.get("expected_digest"), "expected_digest")
-    exists = target.exists()
-    if operation == "create":
-        if expected_digest != "absent" or exists:
-            raise ValueError("create requires an absent target and expected_digest=absent")
-    elif operation == "update":
-        if not exists or not target.is_file():
-            raise FileNotFoundError(f"Obsidian note does not exist: {payload['target_path']}")
-        observed = _digest_bytes(target.read_bytes())
-        if observed != expected_digest:
-            raise ValueError("expected_digest does not match the current Obsidian note")
-    else:
-        raise ValueError("operation must be create or update")
-    content = render_obsidian_note(payload)
-    mode = stat.S_IMODE(target.stat().st_mode) if exists else 0o644
-    _atomic_write(target, content, mode=mode, expected_digest=expected_digest)
-    readback = target.read_bytes()
-    result_digest = _digest_bytes(readback)
-    if readback != content:
-        raise RuntimeError("Obsidian authority readback differs from the atomic write")
+    ledger_key = _consumed_approval_key(approval["approval_ref"], prop_digest)
+    with path_lock(root / _VAULT_LOCK_FILENAME):
+        if resolve_knowledge_target(target, paths or PersonaPaths.resolve())["registered"]:
+            raise ValueError("registered knowledge must use Framework knowledge writeback")
+        ledger_payload: dict[str, Any] | None = None
+        if consumed_ledger_path is not None:
+            ledger_payload = _load_consumed_ledger(consumed_ledger_path)
+            if ledger_key in ledger_payload["consumed"]:
+                raise ValueError("approval already consumed for this proposal")
+        exists = target.exists()
+        if operation == "create":
+            if expected_digest != "absent" or exists:
+                raise ValueError("create requires an absent target and expected_digest=absent")
+        elif operation == "update":
+            if not exists or not target.is_file():
+                raise FileNotFoundError(f"Obsidian note does not exist: {payload['target_path']}")
+            observed = _digest_bytes(target.read_bytes())
+            if observed != expected_digest:
+                raise ValueError("expected_digest does not match the current Obsidian note")
+        else:
+            raise ValueError("operation must be create or update")
+        content = render_obsidian_note(payload)
+        mode = stat.S_IMODE(target.stat().st_mode) if exists else 0o644
+        _atomic_write(target, content, mode=mode, expected_digest=expected_digest, _locked=True)
+        readback = target.read_bytes()
+        result_digest = _digest_bytes(readback)
+        if readback != content:
+            raise RuntimeError("Obsidian authority readback differs from the atomic write")
+        if consumed_ledger_path is not None and ledger_payload is not None:
+            ledger_payload["consumed"][ledger_key] = {
+                "approval_ref": approval["approval_ref"],
+                "proposal_id": proposal["proposal_id"],
+                "proposal_digest": prop_digest,
+                "target_path": payload["target_path"],
+                "applied_at": datetime.now(timezone.utc).isoformat(),
+            }
+            _atomic_write_json(consumed_ledger_path, ledger_payload)
     return {
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "status": "applied",
         "proposal_id": proposal["proposal_id"],
-        "proposal_digest": proposal_digest(proposal),
+        "proposal_digest": prop_digest,
         "approval_ref": approval["approval_ref"],
         "binding": {
             "capability_id": binding.capability_id,

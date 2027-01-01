@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import copy
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -189,6 +190,8 @@ def _resolve_registry_ref(paths: PersonaPaths, ref: str) -> Path:
 
 
 def _resolve_registry_ref_for(workspace_root: Path, ref: str) -> Path:
+    # Shared cross-workspace registries are an intentional contract (paths.py);
+    # do not restrict resolved registry paths to workspace_root.
     candidate = Path(ref)
     if not candidate.is_absolute():
         candidate = workspace_root / candidate
@@ -483,6 +486,22 @@ def _proposals_dir(paths: PersonaPaths) -> Path:
     return paths.workspace / "shared/memory/.knowledge-proposals"
 
 
+def _writeback_intent_path(paths: PersonaPaths, proposal_id: str) -> Path:
+    return _proposals_dir(paths) / f"{proposal_id}.intent.json"
+
+
+def _load_writeback_intent(intent_path: Path, proposal_id: str) -> dict[str, Any] | None:
+    if not intent_path.is_file():
+        return None
+    try:
+        payload = json.loads(intent_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("proposal_id") != proposal_id:
+        return None
+    return payload
+
+
 @contextmanager
 def _knowledge_state_lock(workspace_root: Path):
     lock_dir = workspace_root / "shared/memory"
@@ -604,34 +623,106 @@ def review_knowledge_writeback(
 
 def apply_knowledge_writeback(paths: PersonaPaths, proposal_id: str) -> dict[str, Any]:
     proposal_path = _proposals_dir(paths) / f"{proposal_id}.json"
+    intent_path = _writeback_intent_path(paths, proposal_id)
     with _knowledge_state_lock(paths.workspace):
         if not proposal_path.is_file():
             raise ValueError(f"unknown knowledge proposal: {proposal_id}")
         record = json.loads(proposal_path.read_text(encoding="utf-8"))
         review = record.get("review")
         if record.get("status") != "accepted" or not isinstance(review, dict):
+            if record.get("status") == "applied":
+                intent_path.unlink(missing_ok=True)
             raise ValueError("knowledge writeback must be accepted before apply")
+        intent = _load_writeback_intent(intent_path, proposal_id)
         knowledge_id = record["knowledge_id"]
         reg_path, registry, item, source, body_path, current_sha = _lookup_item(
             knowledge_id, paths, require_write=True
         )
-        if current_sha != record["expected_sha256"]:
-            raise ValueError("knowledge source changed before writeback apply")
-        existing_prefix = b""
-        if body_path.is_file():
-            existing_prefix, _ = strip_markdown_frontmatter(body_path.read_bytes())
+        existing_raw = body_path.read_bytes() if body_path.is_file() else b""
+        existing_prefix, _ = strip_markdown_frontmatter(existing_raw)
         replacement_bytes = record["replacement_utf8"].encode("utf-8")
         rep_prefix, rep_body = strip_markdown_frontmatter(replacement_bytes)
         canonical_bytes = rep_body if rep_prefix else replacement_bytes
         written_bytes = (existing_prefix + replacement_bytes) if (not rep_prefix and existing_prefix) else replacement_bytes
         new_sha = _sha256_bytes(canonical_bytes)
-        _atomic_write_bytes(body_path, written_bytes)
-        item["body_ref"]["sha256"] = new_sha
-        item["reviewed_at"] = review["reviewed_at"]
-        item["next_review_at"] = review["next_review_at"]
-        _atomic_write_json(reg_path, registry)
+        expected_sha = (
+            intent["expected_sha256"]
+            if intent is not None and isinstance(intent.get("expected_sha256"), str)
+            else record["expected_sha256"]
+        )
+        target_sha = (
+            intent["replacement_sha256"]
+            if intent is not None and isinstance(intent.get("replacement_sha256"), str)
+            else new_sha
+        )
+        matches_expected = current_sha == expected_sha
+        matches_replacement = current_sha in {target_sha, record.get("replacement_sha256")}
+        if not matches_expected and not matches_replacement:
+            raise ValueError("knowledge source changed before writeback apply")
+        if intent is not None and isinstance(intent.get("registry_payload"), dict):
+            intent_item = next(
+                (
+                    entry
+                    for entry in intent["registry_payload"].get("items", [])
+                    if isinstance(entry, dict) and entry.get("knowledge_id") == knowledge_id
+                ),
+                None,
+            )
+            if isinstance(intent_item, dict):
+                intent_body_ref = intent_item.get("body_ref")
+                if isinstance(intent_body_ref, dict) and isinstance(intent_body_ref.get("sha256"), str):
+                    target_sha = intent_body_ref["sha256"]
+                reviewed_at = intent_item.get("reviewed_at", review["reviewed_at"])
+                next_review_at = intent_item.get("next_review_at", review["next_review_at"])
+            else:
+                reviewed_at = review["reviewed_at"]
+                next_review_at = review["next_review_at"]
+        else:
+            reviewed_at = review["reviewed_at"]
+            next_review_at = review["next_review_at"]
+        registry_next = copy.deepcopy(registry)
+        for next_item in registry_next.get("items", []):
+            if isinstance(next_item, dict) and next_item.get("knowledge_id") == knowledge_id:
+                next_item["body_ref"]["sha256"] = target_sha
+                next_item["reviewed_at"] = reviewed_at
+                next_item["next_review_at"] = next_review_at
+                break
+        # Persist WAL intent before touching body_path so a mid-write crash rolls
+        # forward idempotently on retry instead of wedging at status="accepted".
+        if (
+            intent is None
+            or intent.get("expected_sha256") != expected_sha
+            or intent.get("replacement_sha256") != target_sha
+            or not isinstance(intent.get("registry_payload"), dict)
+        ):
+            _atomic_write_json(
+                intent_path,
+                {
+                    "proposal_id": proposal_id,
+                    "knowledge_id": knowledge_id,
+                    "expected_sha256": expected_sha,
+                    "replacement_sha256": target_sha,
+                    "body_path": str(body_path),
+                    "registry_path": str(reg_path),
+                    "registry_payload": registry_next,
+                },
+            )
+        if not matches_replacement or (intent is None and existing_raw != written_bytes):
+            _atomic_write_bytes(body_path, written_bytes)
+        else:
+            written_bytes = existing_raw
+        if (
+            item["body_ref"].get("sha256") != target_sha
+            or item.get("reviewed_at") != reviewed_at
+            or item.get("next_review_at") != next_review_at
+        ):
+            item["body_ref"]["sha256"] = target_sha
+            item["reviewed_at"] = reviewed_at
+            item["next_review_at"] = next_review_at
+            _atomic_write_json(reg_path, registry)
         record["status"] = "applied"
         _atomic_write_json(proposal_path, record)
+        intent_path.unlink(missing_ok=True)
         body_ref = item.get("body_ref") if isinstance(item.get("body_ref"), dict) else {}
         source_id = str(record.get("source_id") or body_ref.get("source_id") or source.get("source_id") or "")
         source_root = str(source.get("root") or body_path.parent)
@@ -664,7 +755,7 @@ def apply_knowledge_writeback(paths: PersonaPaths, proposal_id: str) -> dict[str
         "status": "applied",
         "proposal_id": proposal_id,
         "knowledge_id": knowledge_id,
-        "sha256": new_sha,
+        "sha256": target_sha,
     }
 
 
@@ -684,9 +775,27 @@ def register_knowledge_source(
             raise ValueError("registered body digest differs from expected_sha256")
         actual_sha = verified[1]
         reg_ref = registration.get("registry_ref")
-        if not isinstance(reg_ref, str) or not reg_ref:
+        if not isinstance(reg_ref, str) or not reg_ref.strip():
             raise ValueError("registration missing registry_ref")
+        if ".." in Path(reg_ref).parts:
+            raise ValueError("registration registry_ref must not contain '..'")
         reg_path = _resolve_registry_ref(paths, reg_ref)
+        if not reg_path.is_file() or reg_path.suffix.casefold() != ".json":
+            raise ValueError("registration registry_ref must point to an existing .json file")
+        try:
+            bindings = _load_bindings(paths)
+        except FileNotFoundError as exc:
+            raise ValueError("registration registry_ref is not bound in knowledge-bindings.json") from exc
+        bound_paths: set[Path] = set()
+        for entry in bindings:
+            entry_ref = entry.get("registry_ref")
+            if isinstance(entry_ref, str) and entry_ref.strip():
+                try:
+                    bound_paths.add(_resolve_registry_ref(paths, entry_ref))
+                except (OSError, ValueError):
+                    continue
+        if reg_path not in bound_paths:
+            raise ValueError("registration registry_ref is not bound in knowledge-bindings.json")
         registry = json.loads(reg_path.read_text(encoding="utf-8"))
         item = dict(registration["item"])
         item["body_ref"] = {**dict(item.get("body_ref", {})), "sha256": actual_sha}

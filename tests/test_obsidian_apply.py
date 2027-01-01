@@ -295,3 +295,103 @@ def test_apply_rejects_symlink_escape(tmp_path: Path) -> None:
             binding=binding(vault),
         )
     assert not (outside / "memo.md").exists()
+
+
+def test_apply_consumed_ledger_blocks_replay_after_external_revert(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "memo.md"
+    original = b"# Original\n"
+    note.write_bytes(original)
+    ledger = tmp_path / "consumed-approvals.json"
+
+    note_proposal = proposal(
+        operation="update",
+        target_path="memo.md",
+        body="# Updated",
+        expected_digest=digest(original),
+    )
+    approved = approve_proposal(
+        note_proposal,
+        approval_ref="approval://user/single-use-1",
+        external_write_allowed=True,
+    )
+
+    # First mismatch must fail without burning the approval in the ledger.
+    note.write_bytes(b"# Temporary drift\n")
+    with pytest.raises(ValueError, match="expected_digest"):
+        apply_approved_obsidian_note(
+            approved,
+            approved["approval"],
+            binding=binding(vault),
+            consumed_ledger_path=ledger,
+        )
+    assert not ledger.exists()
+
+    # Restore expected bytes, apply succeeds and records the consumed approval.
+    note.write_bytes(original)
+    receipt = apply_approved_obsidian_note(
+        approved,
+        approved["approval"],
+        binding=binding(vault),
+        consumed_ledger_path=ledger,
+    )
+    assert receipt["status"] == "applied"
+    assert ledger.is_file()
+
+    # Externally reverting the note must not allow replaying the same approval.
+    note.write_bytes(original)
+    with pytest.raises(ValueError, match="already consumed"):
+        apply_approved_obsidian_note(
+            approved,
+            approved["approval"],
+            binding=binding(vault),
+            consumed_ledger_path=ledger,
+        )
+    assert note.read_bytes() == original
+
+
+def test_apply_acquires_vault_lock_before_digest_check_and_replace(tmp_path: Path) -> None:
+    import fcntl
+    import threading
+    import time
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    note = vault / "memo.md"
+    original = b"# Original\n"
+    note.write_bytes(original)
+    note_proposal = proposal(
+        operation="update",
+        target_path="memo.md",
+        body="# Updated under lock",
+        expected_digest=digest(original),
+    )
+    approved = approve_proposal(
+        note_proposal,
+        approval_ref="approval://user/vault-lock-1",
+        external_write_allowed=True,
+    )
+    lock_file = vault / ".opl-persona.lock"
+    finished = threading.Event()
+    errors: list[BaseException] = []
+
+    def writer() -> None:
+        try:
+            apply_approved_obsidian_note(approved, approved["approval"], binding=binding(vault))
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    with lock_file.open("a+b") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        worker = threading.Thread(target=writer)
+        worker.start()
+        time.sleep(0.15)
+        assert not finished.is_set()
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    worker.join(timeout=5)
+    assert finished.is_set()
+    assert not errors
+    assert "# Updated under lock" in note.read_text(encoding="utf-8")
