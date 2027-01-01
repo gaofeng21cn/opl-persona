@@ -79,10 +79,10 @@ def refs(value: object, name: str = "source_refs", *, required: bool = True) -> 
 
 
 @contextmanager
-def workspace_lock(paths: PersonaPaths) -> Iterator[None]:
-    """One shared, stable inode serializes every CLI read/modify/write cycle."""
-    paths.data_root.mkdir(parents=True, exist_ok=True)
-    with (paths.data_root / ".workspace.lock").open("a+b") as handle:
+def path_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive cross-process lock on a stable lock file inode."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
         os.chmod(handle.name, 0o600)
         if os.name == "nt":
             import msvcrt
@@ -112,6 +112,13 @@ def workspace_lock(paths: PersonaPaths) -> Iterator[None]:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def workspace_lock(paths: PersonaPaths) -> Iterator[None]:
+    """One shared, stable inode serializes every CLI read/modify/write cycle."""
+    with path_lock(paths.data_root / ".workspace.lock"):
+        yield
 
 
 def current_relay_memory(item: object) -> bool:

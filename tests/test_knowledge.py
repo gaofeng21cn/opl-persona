@@ -386,3 +386,181 @@ def test_list_and_accept_source_revision_preserve_overdue_dates_and_enforce_cas(
         "owner.research.state",
     ]
     assert sources_out["knowledge_sources"]["quality_debt"] == []
+
+
+def test_writeback_wal_rolls_forward_after_mid_write_crash(store, monkeypatch):
+    import opl_persona.knowledge as knowledge_mod
+
+    body = b"# Policy v1\nOld rule.\n"
+    note, _ = _seed_registry(store.paths.workspace, knowledge_id="owner.research.design", content=body.decode("utf-8"))
+    reg_path = store.paths.workspace / "shared" / "memory" / "sources.json"
+    proposal = propose_knowledge_writeback(
+        "owner.research.design",
+        store.paths,
+        b"# Policy v2\nUpdated rule.\n",
+        source_refs=["review://owner/v2"],
+    )
+    pid = proposal["proposal_id"]
+    review_knowledge_writeback(
+        store.paths,
+        pid,
+        approval_ref="approval://owner/v2",
+        reviewer="owner",
+        reviewed_at="2026-12-01T00:00:00Z",
+        next_review_at="2027-06-01T00:00:00Z",
+    )
+
+    real_write_json = knowledge_mod._atomic_write_json
+    intent_path = store.paths.workspace / "shared" / "memory" / ".knowledge-proposals" / f"{pid}.intent.json"
+    proposal_path = store.paths.workspace / "shared" / "memory" / ".knowledge-proposals" / f"{pid}.json"
+
+    def crash_on_registry(path, payload):
+        if Path(path) == reg_path:
+            raise RuntimeError("simulated crash after body write")
+        return real_write_json(path, payload)
+
+    monkeypatch.setattr(knowledge_mod, "_atomic_write_json", crash_on_registry)
+    with pytest.raises(RuntimeError, match="simulated crash after body write"):
+        apply_knowledge_writeback(store.paths, pid)
+
+    expected_sha = "sha256:" + hashlib.sha256(b"# Policy v2\nUpdated rule.\n").hexdigest()
+    assert note.read_bytes() == b"# Policy v2\nUpdated rule.\n"
+    assert intent_path.is_file()
+    wal = json.loads(intent_path.read_text(encoding="utf-8"))
+    assert wal["proposal_id"] == pid
+    assert wal["replacement_sha256"] == expected_sha
+    assert json.loads(proposal_path.read_text(encoding="utf-8"))["status"] == "accepted"
+
+    # Retry converges body, registry, and proposal status idempotently and removes WAL.
+    monkeypatch.setattr(knowledge_mod, "_atomic_write_json", real_write_json)
+    applied = apply_knowledge_writeback(store.paths, pid)
+    assert applied == {
+        "status": "applied",
+        "proposal_id": pid,
+        "knowledge_id": "owner.research.design",
+        "sha256": expected_sha,
+    }
+    assert json.loads(reg_path.read_text(encoding="utf-8"))["items"][0]["body_ref"]["sha256"] == expected_sha
+    assert json.loads(proposal_path.read_text(encoding="utf-8"))["status"] == "applied"
+    assert not intent_path.exists()
+    with pytest.raises(ValueError, match="must be accepted before apply"):
+        apply_knowledge_writeback(store.paths, pid)
+
+
+def test_writeback_wal_rolls_forward_after_registry_write_and_rejects_foreign_edit(store, monkeypatch):
+    import opl_persona.knowledge as knowledge_mod
+
+    body = b"# Policy v1\nOld rule.\n"
+    note, _ = _seed_registry(store.paths.workspace, knowledge_id="owner.research.design", content=body.decode("utf-8"))
+    proposal = propose_knowledge_writeback(
+        "owner.research.design",
+        store.paths,
+        b"# Policy v2\nUpdated rule.\n",
+        source_refs=["review://owner/v2"],
+    )
+    pid = proposal["proposal_id"]
+    review_knowledge_writeback(
+        store.paths,
+        pid,
+        approval_ref="approval://owner/v2",
+        reviewer="owner",
+        reviewed_at="2026-12-01T00:00:00Z",
+        next_review_at="2027-06-01T00:00:00Z",
+    )
+    proposal_path = store.paths.workspace / "shared" / "memory" / ".knowledge-proposals" / f"{pid}.json"
+    real_write_json = knowledge_mod._atomic_write_json
+
+    def crash_on_proposal(path, payload):
+        if Path(path) == proposal_path:
+            raise RuntimeError("simulated crash before proposal applied")
+        return real_write_json(path, payload)
+
+    monkeypatch.setattr(knowledge_mod, "_atomic_write_json", crash_on_proposal)
+    with pytest.raises(RuntimeError, match="simulated crash before proposal applied"):
+        apply_knowledge_writeback(store.paths, pid)
+
+    monkeypatch.setattr(knowledge_mod, "_atomic_write_json", real_write_json)
+    applied = apply_knowledge_writeback(store.paths, pid)
+    assert applied["status"] == "applied"
+
+    # A foreign edit matching neither expected_sha256 nor replacement_sha256 still fails closed.
+    p2 = propose_knowledge_writeback(
+        "owner.research.design",
+        store.paths,
+        b"# Policy v3\nNext rule.\n",
+        source_refs=["review://owner/v3"],
+    )
+    review_knowledge_writeback(
+        store.paths,
+        p2["proposal_id"],
+        approval_ref="approval://owner/v3",
+        reviewer="owner",
+        reviewed_at="2026-12-02T00:00:00Z",
+        next_review_at="2027-06-02T00:00:00Z",
+    )
+    note.write_bytes(b"# Unrelated external edit\n")
+    with pytest.raises(ValueError, match="changed before writeback apply"):
+        apply_knowledge_writeback(store.paths, p2["proposal_id"])
+
+
+def test_register_knowledge_source_allows_bound_external_registry_and_rejects_unbound_or_traversal(store, tmp_path):
+    from opl_persona.knowledge import register_knowledge_source
+
+    shared_dir = tmp_path / "shared-reg"
+    shared_dir.mkdir()
+    bound_reg = shared_dir / "registry.json"
+    bound_reg.write_text(json.dumps({"sources": [], "items": []}), encoding="utf-8")
+    unbound_reg = shared_dir / "other.json"
+    unbound_reg.write_text(json.dumps({"sources": [], "items": []}), encoding="utf-8")
+    non_json = shared_dir / "registry.txt"
+    non_json.write_text("{}", encoding="utf-8")
+    (store.paths.workspace / "shared" / "memory").mkdir(parents=True, exist_ok=True)
+    (store.paths.workspace / "shared" / "memory" / "knowledge-bindings.json").write_text(
+        json.dumps({"registries": [{"registry_ref": str(bound_reg)}]}),
+        encoding="utf-8",
+    )
+    body_path = tmp_path / "note.md"
+    body_bytes = b"# New Note\n"
+    body_path.write_bytes(body_bytes)
+    sha = "sha256:" + hashlib.sha256(body_bytes).hexdigest()
+    review = {"reviewer": "owner", "reviewed_at": "2026-12-01T00:00:00Z", "next_review_at": "2027-06-01T00:00:00Z"}
+
+    # Bound cross-workspace registry outside workspace_root succeeds.
+    result = register_knowledge_source(
+        store.paths,
+        {"registry_ref": str(bound_reg), "item": {"knowledge_id": "owner.external", "body_ref": {"source_id": "s", "ref": "note.md"}}},
+        expected_sha256=sha,
+        approval_ref="approval://owner/reg",
+        review=review,
+        expected_body_path=body_path,
+    )
+    assert result["status"] == "registered"
+
+    # Unbound JSON, non-JSON, and '..' traversal are rejected.
+    with pytest.raises(ValueError, match="not bound"):
+        register_knowledge_source(
+            store.paths,
+            {"registry_ref": str(unbound_reg), "item": {"knowledge_id": "owner.bad"}},
+            expected_sha256=sha,
+            approval_ref="approval://owner/reg",
+            review=review,
+            expected_body_path=body_path,
+        )
+    with pytest.raises(ValueError, match=r"\.json"):
+        register_knowledge_source(
+            store.paths,
+            {"registry_ref": str(non_json), "item": {"knowledge_id": "owner.bad"}},
+            expected_sha256=sha,
+            approval_ref="approval://owner/reg",
+            review=review,
+            expected_body_path=body_path,
+        )
+    with pytest.raises(ValueError, match=r"\.\."):
+        register_knowledge_source(
+            store.paths,
+            {"registry_ref": str(shared_dir / "sub" / ".." / "registry.json"), "item": {"knowledge_id": "owner.bad"}},
+            expected_sha256=sha,
+            approval_ref="approval://owner/reg",
+            review=review,
+            expected_body_path=body_path,
+        )
