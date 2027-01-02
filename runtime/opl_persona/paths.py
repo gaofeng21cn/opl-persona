@@ -8,7 +8,6 @@ from typing import Any
 
 from ._opl_profile_workspace import (
     MARKER_NAME,
-    PROFILE_WORKSPACE_ENV,
     WORKSPACE_SCHEMA,
     default_profile_workspace,
     initialize_profile_workspace,
